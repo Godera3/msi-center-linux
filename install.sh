@@ -1,6 +1,9 @@
 #!/bin/bash
 # Installer for msi-center-linux.
-# - Installs the package (pip) and console scripts
+# - Installs the package system-wide and console scripts into /usr/local/bin
+#   (system-wide, not user-site, so the root fan service runs root-owned code)
+# - Removes any user-site install, which would shadow /usr/local/bin in PATH
+# - After `git pull`, re-run this script to refresh the installed copy
 # - Installs the polkit rule so the helper runs without a password prompt
 # - Optionally installs the thermal governor as a systemd service
 set -euo pipefail
@@ -12,8 +15,11 @@ fi
 
 REAL_USER="${SUDO_USER:-$USER}"
 
-echo "== Installing package (as $REAL_USER) =="
-sudo -u "$REAL_USER" pip install --user .
+echo "== Removing any user-site install (it shadows /usr/local/bin) =="
+sudo -u "$REAL_USER" pip uninstall -y msi-center-linux 2>/dev/null || true
+
+echo "== Installing package (system-wide) =="
+pip3 install --break-system-packages .
 
 echo "== Installing polkit rule =="
 install -d /etc/polkit-1/rules.d
