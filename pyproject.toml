@@ -1,0 +1,41 @@
+[build-system]
+requires = ["setuptools>=61.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "msi-center-linux"
+version = "0.1.0"
+description = "Native Linux implementation for MSI Center functionality"
+readme = "README.md"
+requires-python = ">=3.10"
+license = {text = "MIT"}
+authors = [
+    {name = "Gabriel", email = "gabriel@example.com"}
+]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: End Users/Desktop",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+]
+dependencies = [
+    "psutil>=5.9.0",
+]
+
+[project.optional-dependencies]
+gui = ["PyQt6>=6.5.0"]
+
+[project.scripts]
+msi-center-linux = "msi_center_linux.cli:main"
+msi-kbd-backlight = "msi_center_linux.backlight_gui:main"
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["msi_center_linux*"]
+
+[tool.setuptools.package-dir]
+"" = "."
