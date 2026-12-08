@@ -2,23 +2,28 @@
 
 Native Linux implementation of MSI Center functionality for MSI laptops.
 
-Replaces the Windows MSI Center app with a lightweight Python CLI using the `msi-ec` kernel module.
+Replaces the Windows MSI Center app with a lightweight Python CLI and PyQt6 GUI using the `msi-ec` kernel module.
 
-## Features (All Mandatory Scope Items Working)
+## Features
 
 | # | Feature | Implementation |
 |---|---------|----------------|
 | 1 | **User Scenarios / Profiles** | 4 scenarios: Extreme Performance, Balanced, Silent, Super Battery |
-| 2 | **Fan / Cooling** | Auto/Silent/Advanced modes, Cooler Boost, 4 fan curves + custom |
+| 2 | **Fan / Cooling** | Auto/Silent/Advanced modes, Cooler Boost, threshold-based thermal governor (`fan --watch`). msi-ec exposes no per-point fan curves on this hardware — the governor steps fan mode + cooler boost with hysteresis instead |
 | 3 | **Hardware Monitoring** | CPU/GPU temps, NVIDIA metrics, battery, fan RPM, watch mode |
 | 4 | **Battery / Charging** | 80% limit (Super Battery), custom thresholds via TLP, power profiles |
 | 5 | **Keyboard Backlight** | Single-zone `msiacpi::kbd_backlight` levels 0-3 |
-| 7 | **Display / Color** | Brightness via intel_backlight, framework for ICC/ddcutil |
-| 9 | **EC Extras** | Fn key lock, webcam toggle, Windows key lock |
+| 7 | **Display / Color** | X11 gamma presets (cool/warm/reading/night) via `xrandr`, DDC/CI via `ddcutil` (optional) |
+| 9 | **EC Extras** | Fn/Win key swap, webcam toggle |
+| — | **GUI** | `msi-center-gui` — PyQt6 control panel (Dashboard, Performance, Battery, Keyboard, Display, Diagnostics) |
+| — | **Diagnostics** | Boot timing, failed systemd units, SMART health, memory, disk, journal usage (read-only) |
+
+EC writes go through a whitelisted polkit helper (`msi-center-ec-write`), so the
+apps run as the user and elevate only the specific sysfs writes.
 
 **Optional (Deferred):**
 - #6 Gaming Gear (HID peripherals: keyboards, mice, headsets)
-- #8 System Tools (diagnosis, recovery, etc.)
+- #8 System Tools beyond read-only diagnostics
 
 ## Hardware Support
 
@@ -34,13 +39,23 @@ Replaces the Windows MSI Center app with a lightweight Python CLI using the `msi
 ```bash
 git clone https://github.com/Godera3/msi-center-linux.git
 cd msi-center-linux
-
-# Install as editable package
-pip install --break-system-packages -e .
-
-# Or install to user site
-pip install --user -e .
+sudo ./install.sh   # system-wide install + polkit rule for the EC-write helper
 ```
+
+`install.sh` installs the package system-wide (so the root fan service runs
+root-owned code), removes any user-site install that would shadow it, and
+installs the polkit rule that lets `msi-center-ec-write` run passwordless for
+whitelisted msi-ec attributes.
+
+For development, an editable user-site install also works:
+
+```bash
+pip install --user --break-system-packages -e .
+```
+
+Re-run `sudo ./install.sh` after pulling if you want the system-wide copy refreshed.
+
+The PyQt6 GUI needs the `gui` extra: `pip install --user --break-system-packages -e '.[gui]'`
 
 ## Usage
 
@@ -60,10 +75,10 @@ msi-center-linux battery
 msi-center-linux battery --super-battery true
 msi-center-linux battery --profile balanced
 
-# Fan curves
-msi-center-linux fan --list
-msi-center-linux fan --set-active balanced
-msi-center-linux fan --show-active
+# Fan / thermal governor (thresholds with hysteresis)
+msi-center-linux fan --once          # evaluate once and apply
+msi-center-linux fan --watch         # governor loop (or systemd service, see install.sh)
+msi-center-linux fan --no-quiet      # never drop to silent at low temps
 
 # Keyboard backlight (0=Off, 1=Low, 2=Medium, 3=High)
 msi-center-linux keyboard --level 2
@@ -83,21 +98,31 @@ msi-center-linux scenario --status
 msi-center-linux monitor
 msi-center-linux monitor --watch --interval 2
 msi-center-linux monitor --json
+
+# Display colour (X11 gamma presets, DDC/CI for external monitors)
+msi-center-linux color --status
+msi-center-linux color --preset warm
+msi-center-linux color --reset
+
+# Read-only diagnostics (boot, failed units, SMART, memory, disk)
+msi-center-linux diagnostics
+
+# GUI
+msi-center-gui
 ```
 
 ## Scenarios
 
-| Scenario | Shift Mode | Fan Mode | Cooler Boost | Super Battery | Fan Curve | Power Profile |
-|----------|------------|----------|--------------|---------------|-----------|---------------|
-| Extreme Performance | Turbo | Advanced | ON | OFF | Cooler Boost | Performance |
-| Balanced | Comfort | Auto | OFF | OFF | Balanced | Balanced |
-| Silent | Eco | Silent | OFF | OFF | Silent | Power Saver |
-| Super Battery | Eco | Silent | OFF | ON (80%) | Silent | Power Saver |
+| Scenario | Shift Mode | Fan Mode | Cooler Boost | Super Battery | Power Profile |
+|----------|------------|----------|--------------|---------------|---------------|
+| Extreme Performance | Turbo | Advanced | ON | OFF | Performance |
+| Balanced | Comfort | Auto | OFF | OFF | Balanced |
+| Silent | Eco | Silent | OFF | OFF | Power Saver |
+| Super Battery | Eco | Silent | OFF | ON (80%) | Power Saver |
 
 ## Configuration
 
 Stored in `~/.config/msi-center-linux/`:
-- `fan_curves.json` — Custom fan curves
 - `scenarios.json` — Custom scenarios
 - `active_scenario` — Last applied scenario
 
@@ -105,23 +130,38 @@ Stored in `~/.config/msi-center-linux/`:
 
 - Linux kernel 6.6+ with `msi-ec` module
 - `python3` (3.10+)
-- `psutil` (system metrics)
-- `pkexec` (root sysfs writes)
+- `PyQt6` (GUI only — `pip install '.[gui]'`)
+- `pkexec` + polkit (privileged EC writes via the whitelisted helper)
+- `xrandr` (X11 gamma presets)
 - `nvidia-smi` (optional, GPU metrics)
 - `powerprofilesctl` (optional, system power profiles)
 - `tlp` (optional, custom charge thresholds)
+- `ddcutil` (optional, external-monitor VCP control)
 
 ## Architecture
 
 ```
 msi_center_linux/
-├── cli.py          # Main CLI entry point
+├── cli.py          # Main CLI entry point (ec/thermal/battery/fan/keyboard/scenario/monitor/color/diagnostics)
 ├── ec.py           # Low-level msi-ec sysfs interface
-├── fan.py          # Fan curves + advanced mode
+├── _ec_write.py    # Whitelisted root helper for polkit (only path polkit trusts)
+├── fan.py          # Thermal governor (hysteresis thresholds; msi-ec has no per-point curves)
 ├── power.py        # Battery, charge limits, power profiles
 ├── monitor.py      # Aggregated hardware monitoring
 ├── keyboard.py     # Single-zone keyboard backlight
-└── scenarios.py    # User scenario/profile management
+├── scenarios.py    # User scenario/profile management
+├── color.py        # X11 gamma presets + DDC/CI (ddcutil)
+├── diagnostics.py  # Read-only system diagnostics
+└── backlight_gui.py
+
+msi_center_gui/     # PyQt6 control panel (msi-center-gui)
+├── app.py          # Main window, sidebar navigation
+├── pages_monitor.py# Dashboard + Diagnostics pages
+├── pages_control.py# Performance / Battery / Keyboard / Display pages
+└── theme.py, widgets.py
+
+data/               # polkit rule + example systemd unit for the fan governor
+tests/              # pytest suite (ec, fan/scenarios, power)
 ```
 
 ## Reverse Engineering Notes
