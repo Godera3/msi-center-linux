@@ -1,0 +1,12 @@
+[Unit]
+Description=MSI Center thermal governor (fan mode + cooler boost by temperature)
+After=multi-user.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/msi-center-linux fan --watch
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

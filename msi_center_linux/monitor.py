@@ -4,12 +4,40 @@ Aggregates data from msi-ec, hwmon, nvidia-smi, and other sources.
 """
 
 import subprocess
-import re
+
 from pathlib import Path
 from typing import Optional, Dict, List, Any
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from .ec import MSIECController, ThermalData
 from .power import PowerController, BatteryInfo
+
+
+def _read_proc_stat_cores() -> List[List[int]]:
+    cores = []
+    with open("/proc/stat") as f:
+        for line in f:
+            if not line.startswith("cpu") or line.startswith("cpu "):
+                continue
+            parts = line.split()
+            if len(parts) >= 8:
+                cores.append([int(x) for x in parts[1:8]])
+    return cores
+
+
+def _sample_cpu_utilization(interval: float = 0.15) -> List[float]:
+    try:
+        first = _read_proc_stat_cores()
+        time.sleep(interval)
+        second = _read_proc_stat_cores()
+    except Exception:
+        return []
+    utils = []
+    for a, b in zip(first, second):
+        deltas = [y - x for x, y in zip(a, b)]
+        total = sum(deltas)
+        idle = deltas[3] + (deltas[4] if len(deltas) > 4 else 0)
+        utils.append(round(100.0 * (total - idle) / total, 1) if total > 0 else 0.0)
+    return utils
 
 
 @dataclass
@@ -144,21 +172,8 @@ class HardwareMonitor:
                     except Exception:
                         pass
             
-            # Read utilization from /proc/stat (simplified)
-            utilizations = []
-            try:
-                with open("/proc/stat") as f:
-                    lines = f.readlines()
-                for line in lines[1:]:  # Skip first line (aggregate)
-                    if line.startswith("cpu"):
-                        parts = line.split()
-                        if len(parts) >= 8:
-                            total = sum(int(x) for x in parts[1:8])
-                            idle = int(parts[4])
-                            if total > 0:
-                                utilizations.append(100.0 * (total - idle) / total)
-            except Exception:
-                pass
+            # Per-core utilization as a delta over ~150ms (not the since-boot average)
+            utilizations = _sample_cpu_utilization()
             
             return CPUMetrics(
                 temperature=pkg_temp or (core_temps[0] if core_temps else 0),
@@ -218,8 +233,9 @@ class HardwareMonitor:
             "battery": {
                 "percent": battery.capacity_percent,
                 "status": battery.status,
-                "capacity_now": battery.capacity_now,
-                "capacity_full": battery.capacity_full,
+                "capacity_now": battery.capacity_now_mah,
+                "capacity_full": battery.capacity_full_mah,
+                "units": battery.units,
                 "health": battery.health_percent,
                 "cycles": battery.cycle_count,
                 "time_to_full": self.power.time_to_full,
@@ -230,7 +246,8 @@ class HardwareMonitor:
                 "fan_mode": self.ec.fan_mode.value,
                 "cooler_boost": self.ec.cooler_boost,
                 "super_battery": self.ec.super_battery,
-                "fn_key_locked": self.ec.fn_key_locked,
+                "fn_key_side": self.ec.fn_key_side,
+                "fn_win_swapped": self.ec.fn_win_swapped,
                 "webcam_enabled": self.ec.webcam_enabled,
             },
         }

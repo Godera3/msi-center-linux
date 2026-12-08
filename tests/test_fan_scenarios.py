@@ -1,0 +1,121 @@
+import sys
+from pathlib import Path
+from unittest import mock
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from msi_center_linux.ec import FanMode, ShiftMode
+from msi_center_linux.fan import ThermalGovernor, DEFAULT_POLICY
+from msi_center_linux.scenarios import (
+    ScenarioManager, ScenarioConfig, DEFAULT_SCENARIOS,
+)
+
+
+class FakeEC:
+    def __init__(self, temp=50):
+        self._temp = temp
+        self.fan_mode = FanMode.AUTO
+        self.cooler_boost = False
+        self.shift_mode = ShiftMode.COMFORT
+        self.super_battery = False
+
+    @property
+    def cpu_temp(self):
+        return self._temp
+
+
+def governor_at(temp, **kw):
+    ec = FakeEC(temp)
+    return ThermalGovernor(ec=ec, **kw), ec
+
+
+def test_hot_enables_cooler_boost():
+    gov, ec = governor_at(90)
+    s = gov.apply_once()
+    assert ec.cooler_boost is True
+    assert ec.fan_mode == FanMode.ADVANCED
+    assert s["target"] == "boost"
+
+
+def test_hysteresis_holds_boost_above_exit_threshold():
+    gov, ec = governor_at(80)  # above boost_off (78), below boost_on (85)
+    ec.cooler_boost = True     # currently boosting
+    ec.fan_mode = FanMode.ADVANCED
+    s = gov.apply_once()
+    assert ec.cooler_boost is True
+    assert s["target"] == "boost"
+
+
+def test_drop_below_boost_exit_leaves_boost():
+    gov, ec = governor_at(70)
+    ec.cooler_boost = True
+    ec.fan_mode = FanMode.ADVANCED
+    s = gov.apply_once()
+    assert ec.cooler_boost is False
+    assert s["target"] == "advanced"  # 70 >= advanced_off(68)
+
+
+def test_quiet_when_cool_drops_to_silent():
+    gov, ec = governor_at(45)
+    ec.fan_mode = FanMode.AUTO
+    s = gov.apply_once()
+    assert ec.fan_mode == FanMode.SILENT
+    assert s["target"] == "silent"
+
+
+def test_no_quiet_when_cool_stays_auto():
+    gov, ec = governor_at(45, quiet_when_cool=False)
+    ec.fan_mode = FanMode.SILENT
+    s = gov.apply_once()
+    assert ec.fan_mode == FanMode.AUTO
+
+
+def test_mid_range_is_auto():
+    gov, ec = governor_at(60)
+    ec.fan_mode = FanMode.SILENT
+    gov.apply_once()
+    assert ec.fan_mode == FanMode.AUTO
+
+
+def _patched_manager(monkeypatch, tmp_path):
+    cfg = tmp_path / "cfg"
+    cfg.mkdir()
+    monkeypatch.setattr(ScenarioManager, "CONFIG_DIR", cfg)
+    monkeypatch.setattr(ScenarioManager, "SCENARIOS_FILE", cfg / "scenarios.json")
+    monkeypatch.setattr(ScenarioManager, "ACTIVE_FILE", cfg / "active_scenario")
+    ec = mock.Mock()
+    ec.shift_mode = ShiftMode.ECO
+    ec.fan_mode = FanMode.SILENT
+    ec.cooler_boost = True
+    ec.super_battery = True
+    power = mock.Mock()
+    power.set_power_profile.return_value = True
+    power.get_power_profile.return_value = "power-saver"
+    mgr = ScenarioManager(ec=ec, power_ctrl=power, monitor=mock.Mock())
+    return mgr, ec, power
+
+
+def test_legacy_keys_dropped_on_load():
+    sc = ScenarioConfig.from_dict({
+        "name": "Custom", "shift_mode": "eco", "fan_mode": "silent",
+        "cooler_boost": False, "super_battery": False,
+        "fan_curve": "silent", "charge_limit": 80,
+    })
+    assert not hasattr(sc, "fan_curve")
+    assert not hasattr(sc, "charge_limit")
+
+
+def test_apply_scenario_sets_ec_and_profile(monkeypatch, tmp_path):
+    mgr, ec, power = _patched_manager(monkeypatch, tmp_path)
+    result = mgr.apply_scenario("balanced")
+    assert result["ok"], result
+    assert ec.shift_mode == ShiftMode.COMFORT
+    assert ec.fan_mode == FanMode.AUTO
+    assert ec.cooler_boost is False
+    power.set_power_profile.assert_called_with("balanced")
+
+
+def test_apply_unknown_scenario(monkeypatch, tmp_path):
+    mgr, _, _ = _patched_manager(monkeypatch, tmp_path)
+    result = mgr.apply_scenario("does-not-exist")
+    assert result["ok"] is False

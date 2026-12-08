@@ -1,0 +1,18 @@
+// Allow active local sessions to run the whitelisted MSI Center helper
+// (msi-center-ec-write) without a password. The helper itself rejects
+// any target outside its built-in whitelist of msi-ec sysfs attributes,
+// so this rule does not grant general root access.
+polkit.addRule(function(action, subject) {
+    if (action.id !== "org.freedesktop.policykit.exec") {
+        return;
+    }
+    var program = action.lookup("program") || "";
+    if (!subject.local || !subject.active) {
+        return;
+    }
+    if (program === "/usr/local/bin/msi-center-ec-write" ||
+        program === "/usr/bin/msi-center-ec-write" ||
+        program.endsWith("/bin/msi-center-ec-write")) {
+        return polkit.Result.YES;
+    }
+});

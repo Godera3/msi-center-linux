@@ -1,325 +1,376 @@
 """
-CLI entry point for MSI Center Linux.
+MSI Center Linux command line interface.
 """
 
 import sys
-import argparse
 import json
-from typing import Optional
-from .scenarios import create_default_manager, ScenarioManager
+import argparse
+from . import __version__
+from .scenarios import create_default_manager
 from .ec import MSIECController, ShiftMode, FanMode
-from .fan import FanController
+from .fan import ThermalGovernor, DEFAULT_POLICY
 from .power import PowerController
 from .monitor import HardwareMonitor
 from .keyboard import KeyboardBacklight, BacklightLevel
+from .color import ColorController, GAMMA_PRESETS
+from .diagnostics import Diagnostics
 
 
 def cmd_ec(args) -> int:
-    """EC control commands."""
     ec = MSIECController()
-    
+
     if args.shift_mode:
-        try:
-            ec.shift_mode = ShiftMode(args.shift_mode)
-            print(f"Shift mode set to {args.shift_mode}")
-        except ValueError:
-            print(f"Invalid shift mode. Available: {[m.value for m in ShiftMode]}")
-            return 1
+        ec.shift_mode = ShiftMode(args.shift_mode)
+        print(f"Shift mode set to {args.shift_mode}")
     elif args.fan_mode:
-        try:
-            ec.fan_mode = FanMode(args.fan_mode)
-            print(f"Fan mode set to {args.fan_mode}")
-        except ValueError:
-            print(f"Invalid fan mode. Available: {[m.value for m in FanMode]}")
-            return 1
+        ec.fan_mode = FanMode(args.fan_mode)
+        print(f"Fan mode set to {args.fan_mode}")
     elif args.cooler_boost is not None:
         ec.cooler_boost = args.cooler_boost
         print(f"Cooler boost {'enabled' if args.cooler_boost else 'disabled'}")
     elif args.super_battery is not None:
         ec.super_battery = args.super_battery
         print(f"Super battery {'enabled' if args.super_battery else 'disabled'}")
-    elif args.fn_key is not None:
-        ec.fn_key_locked = args.fn_key
-        print(f"Fn key {'locked' if args.fn_key else 'unlocked'}")
     elif args.webcam is not None:
         ec.webcam_enabled = args.webcam
         print(f"Webcam {'enabled' if args.webcam else 'disabled'}")
-    elif args.win_key is not None:
-        ec.win_key_locked = args.win_key
-        print(f"Windows key {'locked' if args.win_key else 'unlocked'}")
+    elif args.fn_win_swap is not None:
+        ec.swap_fn_win(args.fn_win_swap)
+        state = "swapped (Fn on left)" if args.fn_win_swap else "factory (Fn on right)"
+        print(f"Fn/Win keys {state}")
     else:
-        # Show status
-        print(f"Shift Mode: {ec.shift_mode.value}")
-        print(f"Fan Mode: {ec.fan_mode.value}")
+        print(f"Shift Mode:   {ec.shift_mode.value}")
+        print(f"Fan Mode:     {ec.fan_mode.value}")
         print(f"Cooler Boost: {'on' if ec.cooler_boost else 'off'}")
-        print(f"Super Battery: {'on' if ec.super_battery else 'off'}")
-        print(f"Fn Key Locked: {'yes' if ec.fn_key_locked else 'no'}")
-        print(f"Webcam: {'enabled' if ec.webcam_enabled else 'disabled'}")
-        print(f"Win Key Locked: {'yes' if ec.win_key_locked else 'no'}")
-        print(f"FW Version: {ec.fw_version}")
-        print(f"FW Date: {ec.fw_release_date}")
+        print(f"Super Battery:{' on' if ec.super_battery else ' off'}")
+        print(f"Webcam:       {'enabled' if ec.webcam_enabled else 'disabled'}"
+              + (" (blocked by firmware)" if ec.webcam_blocked else ""))
+        print(f"Fn key side:  {ec.fn_key_side}  (win: {ec.win_key_side})")
+        print(f"FW Version:   {ec.fw_version} ({ec.fw_release_date})")
     return 0
 
 
 def cmd_thermal(args) -> int:
-    """Show thermal data."""
     ec = MSIECController()
-    thermal = ec.get_thermal_data()
-    
+    t = ec.get_thermal_data()
     if args.json:
         print(json.dumps({
-            "cpu_temp": thermal.cpu_temp,
-            "cpu_fan_rpm": thermal.cpu_fan_rpm,
-            "gpu_temp": thermal.gpu_temp,
-            "gpu_fan_rpm": thermal.gpu_fan_rpm,
+            "cpu_temp": t.cpu_temp, "cpu_fan_rpm": t.cpu_fan_rpm,
+            "gpu_temp": t.gpu_temp, "gpu_fan_rpm": t.gpu_fan_rpm,
         }))
     else:
-        print(f"CPU:  {thermal.cpu_temp}°C, Fan: {thermal.cpu_fan_rpm} RPM")
-        print(f"GPU:  {thermal.gpu_temp}°C, Fan: {thermal.gpu_fan_rpm} RPM")
+        print(f"CPU: {t.cpu_temp}°C, Fan: {t.cpu_fan_rpm} RPM")
+        print(f"GPU: {t.gpu_temp}°C, Fan: {t.gpu_fan_rpm} RPM")
     return 0
 
 
 def cmd_battery(args) -> int:
-    """Battery information and control."""
     power = PowerController()
-    
+
     if args.charge_limit is not None:
-        success = power.set_charge_threshold(90, args.charge_limit)
-        print(f"Charge limit set to {args.charge_limit}%: {'ok' if success else 'failed'}")
+        ok, detail = power.set_charge_threshold(args.charge_start, args.charge_limit)
+        print(detail)
+        return 0 if ok else 1
     elif args.super_battery is not None:
         power.charge_limit_enabled = args.super_battery
         print(f"Super battery (80% limit): {'enabled' if args.super_battery else 'disabled'}")
     elif args.profile:
-        success = power.set_power_profile(args.profile)
-        print(f"Power profile set to {args.profile}: {'ok' if success else 'failed'}")
+        ok = power.set_power_profile(args.profile)
+        print(f"Power profile set to {args.profile}: {'ok' if ok else 'failed'}")
+        return 0 if ok else 1
     else:
         info = power.get_battery_info()
+        unit = "mWh" if info.units == "energy" else "mAh"
         if args.json:
             print(json.dumps({
-                "percent": info.capacity_percent,
-                "status": info.status,
-                "capacity_now_mwh": info.capacity_now,
-                "capacity_full_mwh": info.capacity_full,
-                "health_percent": info.health_percent,
-                "cycles": info.cycle_count,
-                "voltage_mv": info.voltage,
-                "current_ma": info.current,
+                "percent": info.capacity_percent, "status": info.status,
+                "capacity_now": info.capacity_now_mah, "capacity_full": info.capacity_full_mah,
+                "capacity_design": info.capacity_design_mah, "units": unit,
+                "health_percent": info.health_percent, "cycles": info.cycle_count,
+                "voltage_mv": info.voltage_mv, "current_ma": info.current_ma,
+                "charge_limit_enabled": power.charge_limit_enabled,
+                "thresholds": power.get_charge_thresholds(),
             }))
         else:
             print(f"Battery: {info.capacity_percent}% ({info.status})")
-            print(f"Capacity: {info.capacity_now}/{info.capacity_full} mWh")
-            print(f"Health: {info.health_percent:.1f}%")
-            print(f"Cycles: {info.cycle_count}")
-            print(f"Voltage: {info.voltage} mV")
-            print(f"Current: {info.current} mA")
-            print(f"Charge limit: {'enabled (80%)' if power.charge_limit_enabled else 'disabled'}")
+            print(f"Charge:  {info.capacity_now_mah}/{info.capacity_full_mah} {unit} "
+                  f"(design {info.capacity_design_mah} {unit})")
+            print(f"Health:  {info.health_percent:.1f}%")
+            print(f"Cycles:  {info.cycle_count}")
+            print(f"Voltage: {info.voltage_mv} mV")
+            print(f"Current: {info.current_ma} mA")
+            print(f"Charge limit: {'80% (Super Battery)' if power.charge_limit_enabled else 'disabled'}")
+            thr = power.get_charge_thresholds()
+            if thr:
+                print(f"Thresholds:   start {thr[0]}% / stop {thr[1]}%")
             print(f"Power profile: {power.get_power_profile()}")
-            if info.status == "Charging":
-                ttf = power.time_to_full
-                if ttf:
-                    print(f"Time to full: {ttf} min")
-            elif info.status == "Discharging":
-                tte = power.time_to_empty
-                if tte:
-                    print(f"Time to empty: {tte} min")
+            if info.status == "Charging" and power.time_to_full:
+                print(f"Time to full: ~{power.time_to_full} min")
+            elif info.status == "Discharging" and power.time_to_empty:
+                print(f"Time to empty: ~{power.time_to_empty} min")
     return 0
 
 
 def cmd_fan(args) -> int:
-    """Fan curve management."""
     ec = MSIECController()
-    fan = FanController(ec)
-    
-    if args.list:
-        for name, curve in fan.curves.items():
-            active = " (active)" if fan.active_curve and fan.active_curve.name.lower() == name else ""
-            points = ", ".join(f"{p.temp}°C:{p.speed}%" for p in curve.points)
-            print(f"  {name}{active}: [{points}]")
-    elif args.set_active:
-        if fan.set_active_curve(args.set_active):
-            print(f"Active curve set to {args.set_active}")
-        else:
-            print(f"Curve not found: {args.set_active}")
-            return 1
-    elif args.show_active:
-        curve = fan.active_curve or fan.curves.get("balanced")
-        if curve:
-            points = ", ".join(f"{p.temp}°C:{p.speed}%" for p in curve.points)
-            print(f"Active: {curve.name} [{points}]")
-    else:
-        print("Use --list, --set-active NAME, or --show-active")
+
+    if args.watch:
+        governor = ThermalGovernor(ec, interval=args.interval,
+                                    quiet_when_cool=not args.no_quiet)
+
+        def report(s):
+            if "error" in s:
+                print(f"error: {s['error']}")
+            else:
+                print(f"cpu={s['cpu_temp']}°C -> {s['target']} "
+                      f"(mode={s['fan_mode']}, boost={'on' if s['cooler_boost'] else 'off'})"
+                      + (" [applied]" if s.get("changed") else ""))
+
+        print("Thermal governor running (Ctrl+C to stop). "
+          "Note: needs write access to the EC (run with sudo or the shipped polkit rule).")
+        try:
+            governor.run(report)
+        except KeyboardInterrupt:
+            print("\nStopped. Fan mode left as-is; reset with: msi-center-linux ec --fan-mode auto")
+        return 0
+
+    if args.once:
+        governor = ThermalGovernor(ec, quiet_when_cool=not args.no_quiet)
+        s = governor.apply_once()
+        print(json.dumps(s) if args.json else
+              f"cpu={s['cpu_temp']}°C -> {s['target']} (mode={s['fan_mode']}, "
+              f"boost={'on' if s['cooler_boost'] else 'off'})")
+        return 0
+
+    print(f"Fan mode:     {ec.fan_mode.value}")
+    print(f"Cooler Boost: {'on' if ec.cooler_boost else 'off'}")
+    print("Governor thresholds:")
+    for k, v in DEFAULT_POLICY.items():
+        print(f"  {k}: {v}°C")
+    print("\nUse --watch to run the governor, --once to apply one evaluation.")
     return 0
 
 
 def cmd_keyboard(args) -> int:
-    """Keyboard backlight control."""
     kb = KeyboardBacklight()
-    
+
     if args.level is not None:
-        try:
-            level = BacklightLevel(args.level)
-            kb.set_level(level)
-            print(f"Backlight set to {level.name} ({level})")
-        except ValueError:
-            print(f"Invalid level. Use 0-3 (Off, Low, Medium, High)")
-            return 1
+        level = BacklightLevel(args.level)
+        kb.set_level(level)
+        print(f"Backlight set to {level.name} ({int(level)})")
     elif args.increase:
         level = kb.increase()
-        print(f"Backlight increased to {level.name} ({level})")
+        print(f"Backlight increased to {level.name} ({int(level)})")
     elif args.decrease:
         level = kb.decrease()
-        print(f"Backlight decreased to {level.name} ({level})")
+        print(f"Backlight decreased to {level.name} ({int(level)})")
     elif args.toggle:
         level = kb.toggle()
-        print(f"Backlight toggled to {level.name} ({level})")
+        print(f"Backlight toggled to {level.name} ({int(level)})")
     else:
         print(kb)
     return 0
 
 
 def cmd_scenario(args) -> int:
-    """Scenario/profile management."""
     mgr = create_default_manager()
-    
+
     if args.list:
         for key, sc in mgr.scenarios.items():
             active = " (active)" if mgr._active == key else ""
             print(f"  {sc.name}{active}")
-            print(f"    Shift: {sc.shift_mode.value}, Fan: {sc.fan_mode.value}")
-            print(f"    Cooler Boost: {sc.cooler_boost}, Super Battery: {sc.super_battery}")
-            if sc.fan_curve:
-                print(f"    Fan Curve: {sc.fan_curve}")
-            if sc.charge_limit:
-                print(f"    Charge Limit: {sc.charge_limit}%")
-            print(f"    {sc.description}")
+            print(f"    Shift: {sc.shift_mode.value}, Fan: {sc.fan_mode.value}, "
+                  f"Cooler Boost: {sc.cooler_boost}, Super Battery: {sc.super_battery}")
+            if sc.description:
+                print(f"    {sc.description}")
     elif args.apply:
-        if mgr.apply_scenario(args.apply):
-            print(f"Applied scenario: {args.apply}")
+        result = mgr.apply_scenario(args.apply)
+        if args.json:
+            print(json.dumps(result, indent=2))
         else:
-            print(f"Scenario not found: {args.apply}")
-            return 1
+            if result["ok"]:
+                print(f"Applied scenario: {args.apply}")
+            else:
+                print(f"Failed to apply {args.apply}:")
+                for step, outcome in result["steps"].items():
+                    print(f"  {step}: {outcome}")
+        return 0 if result["ok"] else 1
     elif args.status:
         status = mgr.get_status()
         if args.json:
             print(json.dumps(status, indent=2))
         else:
-            print(f"Active: {status['active'] or 'none'}")
+            print(f"Active:   {status['active'] or 'none'}")
             print(f"Detected: {status['detected'] or 'none'}")
-            print(f"Matches: {'yes' if status['matches'] else 'no'}")
-            print(f"Shift Mode: {status['ec']['shift_mode']}")
-            print(f"Fan Mode: {status['ec']['fan_mode']}")
-            print(f"Cooler Boost: {'on' if status['ec']['cooler_boost'] else 'off'}")
-            print(f"Super Battery: {'on' if status['ec']['super_battery'] else 'off'}")
+            print(f"Matches:  {'yes' if status['matches'] else 'no'}")
+            print(f"Shift:    {status['ec']['shift_mode']}   Fan: {status['ec']['fan_mode']}")
+            print(f"Boost:    {'on' if status['ec']['cooler_boost'] else 'off'}   "
+                  f"Super Battery: {'on' if status['ec']['super_battery'] else 'off'}")
+            print(f"Power profile: {status['power_profile']}")
     else:
         print("Use --list, --apply NAME, or --status")
     return 0
 
 
 def cmd_monitor(args) -> int:
-    """Full system monitoring."""
     mgr = create_default_manager()
-    
+
     if args.watch:
         import time
         try:
             while True:
-                summary = mgr.monitor.get_summary()
-                print("\033[2J\033[H")  # Clear screen
-                print(f"=== MSI Center Linux Monitor ===")
-                print(f"CPU:  {summary['cpu']['temp']}°C @ {summary['cpu']['fan_rpm']} RPM")
-                print(f"GPU:  {summary['gpu']['temp']}°C @ {summary['gpu']['fan_rpm']} RPM")
-                if summary['gpu']['nvidia_temp']:
-                    print(f"  NVIDIA: {summary['gpu']['nvidia_temp']}°C, {summary['gpu']['utilization']}%, {summary['gpu']['memory_used']}/{summary['gpu']['memory_total']} MB")
-                print(f"Battery: {summary['battery']['percent']}% ({summary['battery']['status']})")
-                print(f"Scenario: {summary['ec']['shift_mode']} / {summary['ec']['fan_mode']}")
+                print("\033[2J\033[H", end="")
+                _print_summary(mgr.monitor.get_summary())
                 time.sleep(args.interval)
         except KeyboardInterrupt:
             print("\nStopped.")
+        return 0
+
+    summary = mgr.monitor.get_summary()
+    if args.json:
+        print(json.dumps(summary, indent=2))
     else:
-        summary = mgr.monitor.get_summary()
-        if args.json:
-            print(json.dumps(summary, indent=2))
-        else:
-            print(f"=== System Summary ===")
-            print(f"CPU:  {summary['cpu']['temp']}°C, Fan: {summary['cpu']['fan_rpm']} RPM")
-            if summary['cpu']['core_temps']:
-                print(f"  Cores: {summary['cpu']['core_temps']}°C")
-            if summary['cpu']['frequencies']:
-                print(f"  Freq: {summary['cpu']['frequencies']} MHz")
-            print(f"GPU:  {summary['gpu']['temp']}°C, Fan: {summary['gpu']['fan_rpm']} RPM")
-            if summary['gpu']['nvidia_temp']:
-                print(f"  NVIDIA: {summary['gpu']['nvidia_temp']}°C, {summary['gpu']['utilization']}%")
-                print(f"  VRAM: {summary['gpu']['memory_used']}/{summary['gpu']['memory_total']} MB")
-                print(f"  Power: {summary['gpu']['power_draw']:.1f}W / {summary['gpu']['power_limit']:.1f}W")
-            print(f"Battery: {summary['battery']['percent']}% ({summary['battery']['status']})")
-            print(f"  Health: {summary['battery']['health']:.1f}%, Cycles: {summary['battery']['cycles']}")
-            print(f"Scenario: {summary['ec']['shift_mode']} / {summary['ec']['fan_mode']}")
-            print(f"  Cooler Boost: {'on' if summary['ec']['cooler_boost'] else 'off'}")
-            print(f"  Super Battery: {'on' if summary['ec']['super_battery'] else 'off'}")
+        _print_summary(summary)
+    return 0
+
+
+def _print_summary(s):
+    print("=== System Summary ===")
+    print(f"CPU: {s['cpu']['temp']}°C, Fan: {s['cpu']['fan_rpm']} RPM")
+    if s['cpu']['core_temps']:
+        print(f"  Cores: {s['cpu']['core_temps']}°C")
+    if s['cpu']['utilization']:
+        avg = sum(s['cpu']['utilization']) / len(s['cpu']['utilization'])
+        print(f"  Load: {avg:.1f}% avg across {len(s['cpu']['utilization'])} cores")
+    print(f"GPU: {s['gpu']['temp']}°C, Fan: {s['gpu']['fan_rpm']} RPM")
+    if s['gpu']['nvidia_temp'] is not None:
+        print(f"  NVIDIA: {s['gpu']['nvidia_temp']}°C, {s['gpu']['utilization']}%, "
+              f"VRAM {s['gpu']['memory_used']}/{s['gpu']['memory_total']} MB, "
+              f"{s['gpu']['power_draw']:.1f}W")
+    print(f"Battery: {s['battery']['percent']}% ({s['battery']['status']})  "
+          f"health {s['battery']['health']:.1f}%  cycles {s['battery']['cycles']}")
+    print(f"Scenario: {s['ec']['shift_mode']} / {s['ec']['fan_mode']}  "
+          f"boost={'on' if s['ec']['cooler_boost'] else 'off'}  "
+          f"super-battery={'on' if s['ec']['super_battery'] else 'off'}")
+
+
+def cmd_color(args) -> int:
+    cc = ColorController()
+
+    if args.status:
+        print(json.dumps(cc.status(), indent=2))
+        return 0
+    if args.preset:
+        ok, detail = cc.apply_preset(args.preset, args.output)
+        print(detail)
+        return 0 if ok else 1
+    if args.reset:
+        ok, detail = cc.reset()
+        print(detail)
+        return 0 if ok else 1
+    if args.ddc_set:
+        display, feature, value = args.ddc_set
+        ok, detail = cc.ddcutil_set(int(display), feature, int(value))
+        print(detail)
+        return 0 if ok else 1
+    if args.ddc_get:
+        display, feature = args.ddc_get
+        out = cc.ddcutil_get(int(display), feature)
+        print(out or "ddcutil unavailable or query failed")
+        return 0
+    print(cc.status())
+    return 0
+
+
+def cmd_diagnostics(args) -> int:
+    diag = Diagnostics()
+    data = diag.collect()
+    if args.json:
+        print(json.dumps(data, indent=2, default=str))
+    else:
+        print(diag.format_text(data))
     return 0
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(
         prog="msi-center-linux",
-        description="MSI Center native Linux implementation"
+        description="MSI Center for Linux — native control for MSI laptops",
     )
-    subparsers = parser.add_subparsers(dest="command", required=True)
-    
-    # EC control
-    p_ec = subparsers.add_parser("ec", help="EC control (shift/fan modes, cooler boost, etc.)")
-    p_ec.add_argument("--shift-mode", choices=[m.value for m in ShiftMode], help="Set shift mode")
-    p_ec.add_argument("--fan-mode", choices=[m.value for m in FanMode], help="Set fan mode")
-    p_ec.add_argument("--cooler-boost", type=lambda x: x.lower() == "true", help="Enable/disable cooler boost")
-    p_ec.add_argument("--super-battery", type=lambda x: x.lower() == "true", help="Enable/disable super battery")
-    p_ec.add_argument("--fn-key", type=lambda x: x.lower() == "true", help="Lock/unlock Fn key")
-    p_ec.add_argument("--webcam", type=lambda x: x.lower() == "true", help="Enable/disable webcam")
-    p_ec.add_argument("--win-key", type=lambda x: x.lower() == "true", help="Lock/unlock Windows key")
-    p_ec.set_defaults(func=cmd_ec)
-    
-    # Thermal
-    p_th = subparsers.add_parser("thermal", help="Show thermal data")
-    p_th.add_argument("--json", action="store_true", help="Output as JSON")
-    p_th.set_defaults(func=cmd_thermal)
-    
-    # Battery
-    p_bat = subparsers.add_parser("battery", help="Battery info and charge control")
-    p_bat.add_argument("--charge-limit", type=int, help="Set charge limit % (via TLP)")
-    p_bat.add_argument("--super-battery", type=lambda x: x.lower() == "true", help="Enable/disable 80% limit")
-    p_bat.add_argument("--profile", choices=["performance", "balanced", "power-saver"], help="Set power profile")
-    p_bat.add_argument("--json", action="store_true", help="Output as JSON")
-    p_bat.set_defaults(func=cmd_battery)
-    
-    # Fan
-    p_fan = subparsers.add_parser("fan", help="Fan curve management")
-    p_fan.add_argument("--list", action="store_true", help="List all curves")
-    p_fan.add_argument("--set-active", help="Set active curve by name")
-    p_fan.add_argument("--show-active", action="store_true", help="Show active curve")
-    p_fan.set_defaults(func=cmd_fan)
-    
-    # Keyboard
-    p_kb = subparsers.add_parser("keyboard", help="Keyboard backlight control")
-    p_kb.add_argument("--level", type=int, choices=[0,1,2,3], help="Set level (0=Off, 1=Low, 2=Medium, 3=High)")
-    p_kb.add_argument("--increase", action="store_true", help="Increase brightness")
-    p_kb.add_argument("--decrease", action="store_true", help="Decrease brightness")
-    p_kb.add_argument("--toggle", action="store_true", help="Toggle on/off")
-    p_kb.set_defaults(func=cmd_keyboard)
-    
-    # Scenario
-    p_sc = subparsers.add_parser("scenario", help="User scenario/profile management")
-    p_sc.add_argument("--list", action="store_true", help="List all scenarios")
-    p_sc.add_argument("--apply", help="Apply scenario by name")
-    p_sc.add_argument("--status", action="store_true", help="Show current status")
-    p_sc.add_argument("--json", action="store_true", help="Output as JSON")
-    p_sc.set_defaults(func=cmd_scenario)
-    
-    # Monitor
-    p_mon = subparsers.add_parser("monitor", help="Full system monitoring")
-    p_mon.add_argument("--watch", action="store_true", help="Continuous monitoring")
-    p_mon.add_argument("--interval", type=float, default=2.0, help="Update interval (seconds)")
-    p_mon.add_argument("--json", action="store_true", help="Output as JSON")
-    p_mon.set_defaults(func=cmd_monitor)
-    
+    parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    p = sub.add_parser("ec", help="EC control (shift/fan modes, toggles)")
+    p.add_argument("--shift-mode", choices=[m.value for m in ShiftMode])
+    p.add_argument("--fan-mode", choices=[m.value for m in FanMode])
+    p.add_argument("--cooler-boost", type=lambda s: s.lower() in ("1", "true", "on", "yes"),
+                   help="true/false")
+    p.add_argument("--super-battery", type=lambda s: s.lower() in ("1", "true", "on", "yes"),
+                   help="true/false")
+    p.add_argument("--webcam", type=lambda s: s.lower() in ("1", "true", "on", "yes"),
+                   help="true/false")
+    p.add_argument("--fn-win-swap", type=lambda s: s.lower() in ("1", "true", "on", "yes"),
+                   help="true=swap Fn/Win, false=factory order")
+    p.set_defaults(func=cmd_ec)
+
+    p = sub.add_parser("thermal", help="CPU/GPU temps and fan RPM")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=cmd_thermal)
+
+    p = sub.add_parser("battery", help="Battery info and charge control")
+    p.add_argument("--charge-limit", type=int, metavar="PCT",
+                   help="set stop threshold %% (uses TLP if available, else kernel sysfs)")
+    p.add_argument("--charge-start", type=int, default=76,
+                   help="start threshold %% for --charge-limit (default 76)")
+    p.add_argument("--super-battery", type=lambda s: s.lower() in ("1", "true", "on", "yes"))
+    p.add_argument("--profile", choices=["performance", "balanced", "power-saver"])
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=cmd_battery)
+
+    p = sub.add_parser("fan", help="Fan status and thermal governor")
+    p.add_argument("--once", action="store_true", help="Evaluate once and apply")
+    p.add_argument("--watch", action="store_true", help="Run the governor loop")
+    p.add_argument("--interval", type=float, default=5.0, help="Governor poll seconds")
+    p.add_argument("--no-quiet", action="store_true",
+                   help="Never drop to silent mode (keep auto at low temps)")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=cmd_fan)
+
+    p = sub.add_parser("keyboard", help="Keyboard backlight (0-3)")
+    p.add_argument("--level", type=int, choices=[0, 1, 2, 3])
+    p.add_argument("--increase", action="store_true")
+    p.add_argument("--decrease", action="store_true")
+    p.add_argument("--toggle", action="store_true")
+    p.set_defaults(func=cmd_keyboard)
+
+    p = sub.add_parser("scenario", help="User scenarios (MSI Center profiles)")
+    p.add_argument("--list", action="store_true")
+    p.add_argument("--apply", metavar="NAME")
+    p.add_argument("--status", action="store_true")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=cmd_scenario)
+
+    p = sub.add_parser("monitor", help="Full system monitoring")
+    p.add_argument("--watch", action="store_true")
+    p.add_argument("--interval", type=float, default=2.0)
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=cmd_monitor)
+
+    p = sub.add_parser("color", help="Display colour (gamma presets + DDC/CI)")
+    p.add_argument("--preset", choices=list(GAMMA_PRESETS), help="Apply gamma preset")
+    p.add_argument("--output", help="xrandr output name (default: all connected)")
+    p.add_argument("--reset", action="store_true", help="Reset gamma to neutral")
+    p.add_argument("--status", action="store_true", help="Show capabilities/outputs")
+    p.add_argument("--ddc-get", nargs=2, metavar=("DISPLAY", "VCP"),
+                   help="Read VCP feature, e.g. --ddc-get 1 10")
+    p.add_argument("--ddc-set", nargs=3, metavar=("DISPLAY", "VCP", "VALUE"),
+                   help="Write VCP feature, e.g. --ddc-set 1 10 50")
+    p.set_defaults(func=cmd_color)
+
+    p = sub.add_parser("diagnostics", help="System diagnostics (boot, SMART, failed units)")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=cmd_diagnostics)
+
     args = parser.parse_args()
     return args.func(args)
 
