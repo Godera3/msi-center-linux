@@ -1,22 +1,25 @@
 """
-MSI Center Linux - Native Linux implementation for MSI laptop control.
-Replaces MSI Center functionality using the msi-ec kernel module.
+MSI Center Linux - native Linux implementation for MSI laptop control.
 """
 
 from .ec import MSIECController
-from .fan import FanController
+from .fan import ThermalGovernor
 from .power import PowerController
 from .monitor import HardwareMonitor
 from .keyboard import KeyboardBacklight
 from .scenarios import ScenarioManager
+from .color import ColorController
+from .diagnostics import Diagnostics
 
 __all__ = [
     'MSIECController',
-    'FanController', 
+    'ThermalGovernor',
     'PowerController',
     'HardwareMonitor',
     'KeyboardBacklight',
     'ScenarioManager',
+    'ColorController',
+    'Diagnostics',
 ]
 
-__version__ = '0.1.0'
+__version__ = '1.0.0'

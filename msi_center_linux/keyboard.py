@@ -3,11 +3,10 @@ Keyboard backlight control for MSI laptops.
 Uses the msiacpi::kbd_backlight LED interface (levels 0-3).
 """
 
-import subprocess
 from pathlib import Path
 from typing import Optional
 from enum import IntEnum
-from .ec import MSIECController
+from .ec import MSIECController, pkexec_write
 
 
 class BacklightLevel(IntEnum):
@@ -48,16 +47,8 @@ class KeyboardBacklight:
         if not 0 <= level <= self._max_brightness:
             raise ValueError(f"Level must be 0-{self._max_brightness}, got {level}")
         
-        try:
-            subprocess.run(
-                ["pkexec", "tee", str(self.LED_PATH / "brightness")],
-                input=str(level).encode(),
-                check=True,
-                capture_output=True
-            )
-            return True
-        except subprocess.CalledProcessError as e:
-            raise RuntimeError(f"Failed to set backlight: {e.stderr.decode()}")
+        pkexec_write(self.LED_PATH / "brightness", str(int(level)))
+        return True
     
     def increase(self) -> BacklightLevel:
         """Increase backlight by one level."""

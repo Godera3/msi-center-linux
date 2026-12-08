@@ -1,25 +1,37 @@
 """
-MSI EC (Embedded Controller) interface via msi-ec kernel module.
-Provides low-level access to shift modes, fan modes, temperatures, and battery controls.
+MSI EC (Embedded Controller) interface via the msi-ec kernel module.
+
+Attribute semantics verified against the msi-ec 0.13 source
+(/usr/src/msi_ec-0.13/msi-ec.c) on this machine:
+
+- shift_mode:    eco | comfort | turbo (read from available_shift_modes)
+- fan_mode:      auto | silent | advanced
+- cooler_boost:  on/off (kstrtobool: on/off/1/0/y/n)
+- super_battery: on/off (80% charge limit)
+- webcam:        on/off (EC webcam toggle)
+- fn_key/win_key: NOT locks. They swap the physical Fn and Win key
+                  positions ("left"/"right"). One EC bit controls both;
+                  fn_key reports the inverse of win_key.
+- fw_version / fw_release_date: read-only
 """
 
-import os
+import shutil
 import subprocess
 from pathlib import Path
-from typing import Optional, List, Dict, Any
+from typing import List, Optional
 from dataclasses import dataclass
 from enum import Enum
 
+MSI_EC_BASE = Path("/sys/devices/platform/msi-ec")
+
 
 class ShiftMode(Enum):
-    """CPU performance shift modes."""
-    TURBO = "turbo"
     ECO = "eco"
     COMFORT = "comfort"
+    TURBO = "turbo"
 
 
 class FanMode(Enum):
-    """Fan control modes."""
     AUTO = "auto"
     SILENT = "silent"
     ADVANCED = "advanced"
@@ -27,25 +39,50 @@ class FanMode(Enum):
 
 @dataclass
 class ThermalData:
-    """Temperature and fan speed readings."""
-    cpu_temp: int  # Celsius
+    cpu_temp: int
     cpu_fan_rpm: int
     gpu_temp: int
     gpu_fan_rpm: int
 
 
+def pkexec_write(path: Path, value: str) -> None:
+    """Write a value to a root-owned sysfs file via pkexec.
+
+    Prefers the whitelisted helper (msi-center-ec-write) so the polkit
+    rule can grant passwordless access to exactly these writes. Falls
+    back to pkexec+tee (which will prompt) when the helper is not
+    installed, e.g. running from a source checkout.
+    """
+    helper = shutil.which("msi-center-ec-write")
+    cmd = (["pkexec", helper, str(path), str(value)]
+           if helper else ["pkexec", "tee", str(path)])
+    try:
+        if helper:
+            result = subprocess.run(cmd, capture_output=True)
+        else:
+            result = subprocess.run(cmd, input=str(value).encode(),
+                                    capture_output=True)
+    except subprocess.CalledProcessError as e:
+        detail = e.stderr.decode(errors="replace").strip() if e.stderr else str(e)
+        raise RuntimeError(f"Failed to write {path}: {detail}") from e
+    if result.returncode != 0:
+        detail = result.stderr.decode(errors="replace").strip() if result.stderr else f"exit {result.returncode}"
+        raise RuntimeError(f"Failed to write {path}: {detail}")
+
+
 class MSIECController:
-    """Interface to MSI Embedded Controller via msi-ec sysfs."""
-    
-    BASE_PATH = Path("/sys/devices/platform/msi-ec")
-    
-    def __init__(self):
-        if not self.BASE_PATH.exists():
-            raise RuntimeError("msi-ec kernel module not loaded or device not found")
+    """Interface to the MSI Embedded Controller via msi-ec sysfs."""
+
+    def __init__(self, base_path: Path = MSI_EC_BASE):
+        self.base = Path(base_path)
+        if not self.base.exists():
+            raise RuntimeError(
+                "msi-ec kernel module not loaded or device not found "
+                f"({self.base} missing)"
+            )
         self._verify_interface()
-    
+
     def _verify_interface(self) -> None:
-        """Verify required sysfs entries exist."""
         required = [
             "shift_mode",
             "fan_mode",
@@ -56,155 +93,149 @@ class MSIECController:
             "gpu/realtime_temperature",
             "gpu/realtime_fan_speed",
         ]
-        for entry in required:
-            if not (self.BASE_PATH / entry).exists():
-                raise RuntimeError(f"Required sysfs entry missing: {entry}")
-    
+        missing = [e for e in required if not (self.base / e).exists()]
+        if missing:
+            raise RuntimeError(f"msi-ec is missing entries: {', '.join(missing)}")
+
     def _read(self, path: str) -> str:
-        """Read a sysfs file."""
         try:
-            return (self.BASE_PATH / path).read_text().strip()
-        except Exception as e:
-            raise RuntimeError(f"Failed to read {path}: {e}")
-    
+            return (self.base / path).read_text().strip()
+        except OSError as e:
+            raise RuntimeError(f"Failed to read {path}: {e}") from e
+
     def _write(self, path: str, value: str) -> None:
-        """Write to a sysfs file (requires root)."""
-        full_path = self.BASE_PATH / path
-        try:
-            # Use pkexec for root writes
-            subprocess.run(
-                ["pkexec", "tee", str(full_path)],
-                input=value.encode(),
-                check=True,
-                capture_output=True
-            )
-        except subprocess.CalledProcessError as e:
-            raise RuntimeError(f"Failed to write {path}: {e.stderr.decode()}")
-    
-    # Shift Mode (User Scenario) Control
+        pkexec_write(self.base / path, value)
+
+    # ── Shift mode ─────────────────────────────────────────────
     @property
     def available_shift_modes(self) -> List[ShiftMode]:
-        """Get available shift modes."""
-        modes = self._read("available_shift_modes").split()
-        return [ShiftMode(m) for m in modes]
-    
+        return [ShiftMode(m) for m in self._read("available_shift_modes").split()]
+
     @property
     def shift_mode(self) -> ShiftMode:
-        """Get current shift mode."""
         return ShiftMode(self._read("shift_mode"))
-    
+
     @shift_mode.setter
     def shift_mode(self, mode: ShiftMode) -> None:
-        """Set shift mode (requires root)."""
         self._write("shift_mode", mode.value)
-    
-    # Fan Mode Control
+
+    # ── Fan mode ───────────────────────────────────────────────
     @property
     def available_fan_modes(self) -> List[FanMode]:
-        """Get available fan modes."""
-        modes = self._read("available_fan_modes").split()
-        return [FanMode(m) for m in modes]
-    
+        return [FanMode(m) for m in self._read("available_fan_modes").split()]
+
     @property
     def fan_mode(self) -> FanMode:
-        """Get current fan mode."""
         return FanMode(self._read("fan_mode"))
-    
+
     @fan_mode.setter
     def fan_mode(self, mode: FanMode) -> None:
-        """Set fan mode (requires root)."""
         self._write("fan_mode", mode.value)
-    
-    # Cooler Boost
+
+    # ── Cooler Boost ───────────────────────────────────────────
     @property
     def cooler_boost(self) -> bool:
-        """Get cooler boost status."""
         return self._read("cooler_boost") == "on"
-    
+
     @cooler_boost.setter
     def cooler_boost(self, enabled: bool) -> None:
-        """Set cooler boost (requires root)."""
         self._write("cooler_boost", "on" if enabled else "off")
-    
-    # Super Battery (Charge Limit)
+
+    # ── Super Battery (80% charge limit) ───────────────────────
     @property
     def super_battery(self) -> bool:
-        """Get super battery (charge limit) status."""
         return self._read("super_battery") == "on"
-    
+
     @super_battery.setter
     def super_battery(self, enabled: bool) -> None:
-        """Set super battery charge limit (requires root)."""
         self._write("super_battery", "on" if enabled else "off")
-    
-    # Thermal Monitoring
+
+    # ── Fn/Win swap ────────────────────────────────────────────
+    @property
+    def fn_key_side(self) -> str:
+        """Where the Fn key physically sits: 'left' or 'right'."""
+        return self._read("fn_key")
+
+    @fn_key_side.setter
+    def fn_key_side(self, side: str) -> None:
+        side = side.lower()
+        if side not in ("left", "right"):
+            raise ValueError("fn_key side must be 'left' or 'right'")
+        self._write("fn_key", side)
+
+    @property
+    def win_key_side(self) -> str:
+        """Where the Windows key physically sits: 'left' or 'right'."""
+        return self._read("win_key")
+
+    @win_key_side.setter
+    def win_key_side(self, side: str) -> None:
+        side = side.lower()
+        if side not in ("left", "right"):
+            raise ValueError("win_key side must be 'left' or 'right'")
+        self._write("win_key", side)
+
+    @property
+    def fn_win_swapped(self) -> bool:
+        """True when Fn and Win are swapped relative to factory default."""
+        return self.fn_key_side == "left"
+
+    def swap_fn_win(self, swapped: bool) -> None:
+        """Swap or unswap the Fn and Windows keys.
+
+        The EC exposes one bit behind both sysfs entries; writing either
+        side performs the same swap. Factory default: Fn on the right,
+        Win on the left.
+        """
+        self.fn_key_side = "left" if swapped else "right"
+
+    # ── Webcam ─────────────────────────────────────────────────
+    @property
+    def webcam_enabled(self) -> bool:
+        return self._read("webcam") == "on"
+
+    @webcam_enabled.setter
+    def webcam_enabled(self, enabled: bool) -> None:
+        self._write("webcam", "on" if enabled else "off")
+
+    @property
+    def webcam_blocked(self) -> bool:
+        """Hardware/firmware webcam block state (read-only)."""
+        try:
+            return self._read("webcam_block") == "on"
+        except RuntimeError:
+            return False
+
+    # ── Thermal monitoring ─────────────────────────────────────
     def get_thermal_data(self) -> ThermalData:
-        """Get current temperatures and fan speeds."""
         return ThermalData(
             cpu_temp=int(self._read("cpu/realtime_temperature")),
             cpu_fan_rpm=int(self._read("cpu/realtime_fan_speed")),
             gpu_temp=int(self._read("gpu/realtime_temperature")),
             gpu_fan_rpm=int(self._read("gpu/realtime_fan_speed")),
         )
-    
+
     @property
     def cpu_temp(self) -> int:
-        """CPU temperature in Celsius."""
         return int(self._read("cpu/realtime_temperature"))
-    
+
     @property
     def cpu_fan_rpm(self) -> int:
-        """CPU fan speed in RPM."""
         return int(self._read("cpu/realtime_fan_speed"))
-    
+
     @property
     def gpu_temp(self) -> int:
-        """GPU temperature in Celsius."""
         return int(self._read("gpu/realtime_temperature"))
-    
+
     @property
     def gpu_fan_rpm(self) -> int:
-        """GPU fan speed in RPM."""
         return int(self._read("gpu/realtime_fan_speed"))
-    
-    # Firmware Info
+
+    # ── Firmware info ──────────────────────────────────────────
     @property
     def fw_version(self) -> str:
-        """EC firmware version."""
         return self._read("fw_version")
-    
+
     @property
     def fw_release_date(self) -> str:
-        """EC firmware release date."""
         return self._read("fw_release_date")
-    
-    # Fn Key / Webcam / Win Key
-    @property
-    def fn_key_locked(self) -> bool:
-        """Check if Fn key is locked."""
-        return self._read("fn_key") == "on"
-    
-    @fn_key_locked.setter
-    def fn_key_locked(self, locked: bool) -> None:
-        """Toggle Fn key lock (requires root)."""
-        self._write("fn_key", "on" if locked else "off")
-    
-    @property
-    def webcam_enabled(self) -> bool:
-        """Check if webcam is enabled."""
-        return self._read("webcam") == "on"
-    
-    @webcam_enabled.setter
-    def webcam_enabled(self, enabled: bool) -> None:
-        """Toggle webcam (requires root)."""
-        self._write("webcam", "on" if enabled else "off")
-    
-    @property
-    def win_key_locked(self) -> bool:
-        """Check if Windows key is locked."""
-        return self._read("win_key") == "on"
-    
-    @win_key_locked.setter
-    def win_key_locked(self, locked: bool) -> None:
-        """Toggle Windows key lock (requires root)."""
-        self._write("win_key", "on" if locked else "off")
