@@ -1,0 +1,84 @@
+"""Keyboard backlight page (single-zone msiacpi::kbd_backlight)."""
+
+from PyQt6.QtCore import Qt
+from PyQt6.QtWidgets import QVBoxLayout, QLabel, QSlider
+
+from msi_center_linux.keyboard import KeyboardBacklight
+
+from .widgets import Card, Page, hrow, make_pill
+
+LEVELS = [("Off", 0), ("Low", 1), ("Medium", 2), ("High", 3)]
+
+
+class KeyboardPage(Page):
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        try:
+            self.kb = KeyboardBacklight()
+            self.error = None
+        except Exception as e:
+            self.kb = None
+            self.error = str(e)
+        root = QVBoxLayout(self)
+        root.setContentsMargins(28, 24, 28, 24)
+        root.setSpacing(14)
+        root.addLayout(self.header("Keyboard", "Single-zone backlight (msiacpi::kbd_backlight)"))
+
+        card = Card("Backlight level")
+        row = hrow()
+        self.buttons = {}
+        for label, level in LEVELS:
+            b = make_pill(label)
+            b.clicked.connect(lambda c=False, l=level: self.set_level(l))
+            row.addWidget(b)
+            self.buttons[level] = b
+        row.addStretch(1)
+        card.body().addLayout(row)
+
+        self.slider = QSlider(Qt.Orientation.Horizontal)
+        self.slider.setMinimum(0)
+        self.slider.setMaximum(3)
+        self.slider.setSingleStep(1)
+        self.slider.setPageStep(1)
+        self.slider.setTickPosition(QSlider.TickPosition.TicksBelow)
+        self.slider.setTickInterval(1)
+        self.slider.sliderReleased.connect(self._on_slider_released)
+        card.body().addWidget(self.slider)
+
+        self.status = QLabel("")
+        self.status.setObjectName("subLabel")
+        card.body().addWidget(self.status)
+        note = QLabel("Per-key RGB is not exposed by this machine's EC — only these levels. "
+                      "Changes go through the whitelisted helper (no password once installed).")
+        note.setObjectName("subLabel")
+        note.setWordWrap(True)
+        card.body().addWidget(note)
+        root.addWidget(card)
+        root.addStretch(1)
+        self.refresh()
+
+    def set_level(self, level):
+        if not self.kb:
+            self.status.setText(self.error or "keyboard backlight unavailable")
+            return
+        self.async_write(lambda: self.kb.set_level(level), self.status,
+                         on_done=lambda _: self.status.setText(f"Level set to {level}"))
+
+    def _on_slider_released(self):
+        self.set_level(self.slider.value())
+
+    def refresh(self):
+        if not self.kb:
+            self.status.setText(self.error or "keyboard backlight unavailable")
+            return
+        try:
+            current = self.kb.current_level
+            for level, btn in self.buttons.items():
+                btn.setChecked(level == current)
+            self.slider.blockSignals(True)
+            self.slider.setMaximum(self.kb.max_level)
+            self.slider.setValue(current)
+            self.slider.blockSignals(False)
+            self.status.setText(f"Current level: {current}/{self.kb.max_level}")
+        except Exception as e:
+            self.status.setText(f"read failed: {e}")

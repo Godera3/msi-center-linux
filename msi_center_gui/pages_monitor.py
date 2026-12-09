@@ -1,100 +1,96 @@
 """Dashboard and Diagnostics pages."""
 
-from PyQt6.QtCore import Qt, QThread, pyqtSignal
+from PyQt6.QtCore import Qt, QTimer, QThread, pyqtSignal
 from PyQt6.QtWidgets import (
-    QWidget, QVBoxLayout, QHBoxLayout, QLabel, QPushButton, QPlainTextEdit,
-    QProgressBar, QGridLayout,
+    QVBoxLayout, QHBoxLayout, QLabel, QPushButton, QPlainTextEdit, QGridLayout,
 )
 
-from .widgets import Card, StatBlock
+from .widgets import Card, TempGauge, Meter, Worker, Page, hrow
 from msi_center_linux.scenarios import create_default_manager
 from msi_center_linux.diagnostics import Diagnostics
 
 
-class DashboardPage(QWidget):
+class DashboardPage(Page):
     def __init__(self, parent=None):
         super().__init__(parent)
         self.mgr = create_default_manager()
         root = QVBoxLayout(self)
         root.setContentsMargins(28, 24, 28, 24)
         root.setSpacing(16)
-
-        header = QLabel("Dashboard")
-        header.setObjectName("appTitle")
-        header.setStyleSheet("padding: 0;")
-        sub = QLabel("Live hardware status — refreshes every 2 seconds")
-        sub.setObjectName("subLabel")
-        root.addWidget(header)
-        root.addWidget(sub)
+        root.addLayout(self.header("Dashboard", "Live hardware status — refreshes every 2 seconds"))
 
         grid = QGridLayout()
         grid.setSpacing(14)
-        self.cpu = StatBlock("CPU Package", "°C")
-        self.gpu = StatBlock("GPU", "°C")
-        self.fan = StatBlock("CPU Fan", "RPM")
-        self.battery = StatBlock("Battery", "%")
-        for i, w in enumerate((self.cpu, self.gpu, self.fan, self.battery)):
-            card = Card()
-            card.body().addWidget(w)
+
+        cpu_card = Card("CPU")
+        self.cpu_gauge = TempGauge("CPU package", "°C")
+        cpu_card.body().addWidget(self.cpu_gauge)
+        gpu_card = Card("GPU")
+        self.gpu_gauge = TempGauge("GPU", "°C")
+        gpu_card.body().addWidget(self.gpu_gauge)
+        fan_card = Card("Fans")
+        self.fan_meter = Meter("CPU fan")
+        self.fan_meter2 = Meter("GPU fan")
+        fan_card.body().addWidget(self.fan_meter)
+        fan_card.body().addWidget(self.fan_meter2)
+        batt_card = Card("Battery")
+        self.batt_meter = Meter("Charge")
+        batt_card.body().addWidget(self.batt_meter)
+
+        for i, card in enumerate((cpu_card, gpu_card, fan_card, batt_card)):
             grid.addWidget(card, 0, i)
         root.addLayout(grid)
 
-        scenario_card = Card("Active scenario")
+        sc_card = Card("Active scenario")
         self.scenario_label = QLabel("—")
         self.scenario_label.setObjectName("bigValue")
         self.scenario_label.setStyleSheet("font-size: 24px;")
         self.scenario_sub = QLabel("")
         self.scenario_sub.setObjectName("subLabel")
-        scenario_card.body().addWidget(self.scenario_label)
-        scenario_card.body().addWidget(self.scenario_sub)
-        root.addWidget(scenario_card)
-
-        self.battery_bar = QProgressBar()
-        self.battery_bar.setRange(0, 100)
-        self.battery_bar.setTextVisible(False)
-        batt_card = Card("Battery level")
-        batt_card.body().addWidget(self.battery_bar)
-        self.battery_detail = QLabel("")
-        self.battery_detail.setObjectName("subLabel")
-        batt_card.body().addWidget(self.battery_detail)
-        root.addWidget(batt_card)
+        self.scenario_sub.setWordWrap(True)
+        sc_card.body().addWidget(self.scenario_label)
+        sc_card.body().addWidget(self.scenario_sub)
+        root.addWidget(sc_card)
 
         root.addStretch(1)
+        self.refresh()
 
     def refresh(self):
         try:
-            summary = self.mgr.monitor.get_summary()
+            s = self.mgr.monitor.get_summary()
         except Exception as e:
             self.scenario_sub.setText(f"monitor error: {e}")
             return
-        s = summary
-        self.cpu.set(str(s["cpu"]["temp"]), f"fan {s['cpu']['fan_rpm']} RPM")
-        gpu_sub = []
-        if s["gpu"]["nvidia_temp"] is not None:
-            gpu_sub.append(f"NV {s['gpu']['nvidia_temp']}°C · {s['gpu']['utilization']}%")
-        if s["gpu"]["memory_used"] is not None:
-            gpu_sub.append(f"{s['gpu']['memory_used']}/{s['gpu']['memory_total']} MB VRAM")
-        self.gpu.set(str(s["gpu"]["temp"]), " · ".join(gpu_sub))
-        self.fan.set(str(s["cpu"]["fan_rpm"]), f"GPU fan {s['gpu']['fan_rpm']} RPM")
+
+        cpu = s["cpu"]
+        gpu = s["gpu"]
+        self.cpu_gauge.set_value(cpu["temp"],
+                                  f"fan {cpu['fan_rpm']} RPM · {len(cpu['core_temps'])} cores")
+        nv = f" · NVIDIA {gpu['nvidia_temp']}°C {gpu['utilization']}%" if gpu["nvidia_temp"] is not None else ""
+        self.gpu_gauge.set_value(gpu["temp"], f"fan {gpu['fan_rpm']} RPM{nv}")
+        self.fan_meter.set(cpu["fan_rpm"] / 6000.0, f"{cpu['fan_rpm']}", "RPM")
+        self.fan_meter2.set(gpu["fan_rpm"] / 6000.0, f"{gpu['fan_rpm']}", "RPM")
+
         b = s["battery"]
-        self.battery.set(str(b["percent"]), f"{b['status']} · health {b['health']:.0f}% · {b['cycles']} cycles")
-        self.battery_bar.setValue(int(b["percent"]))
-        self.battery_detail.setText(
-            f"{b['status']} — {b['capacity_now']}/{b['capacity_full']} mAh"
-        )
+        status = b["status"]
+        self.batt_meter.set(b["percent"] / 100.0, f"{b['percent']}%",
+                            f"{status} · health {b['health']:.0f}% · {b['cycles']} cycles")
+
         try:
-            status = self.mgr.get_status()
-            active = status.get("active")
+            status_d = self.mgr.get_status()
+            active = status_d.get("active")
             if active:
                 self.scenario_label.setText(active)
-            elif status.get("detected"):
-                self.scenario_label.setText(f"{status['detected'].replace('_', ' ').title()} (detected)")
+            elif status_d.get("detected"):
+                self.scenario_label.setText(f"{status_d['detected'].replace('_', ' ').title()} (detected)")
             else:
                 self.scenario_label.setText("Custom / none")
+            ec = s["ec"]
             self.scenario_sub.setText(
-                f"EC: {s['ec']['shift_mode']} · fan {s['ec']['fan_mode']} · "
-                f"boost {'on' if s['ec']['cooler_boost'] else 'off'} · "
-                f"super-battery {'on' if s['ec']['super_battery'] else 'off'}"
+                f"EC: {ec['shift_mode']} · fan {ec['fan_mode']} · "
+                f"boost {'on' if ec['cooler_boost'] else 'off'} · "
+                f"super-battery {'on' if ec['super_battery'] else 'off'} · "
+                f"profile {status_d['power_profile']}"
             )
         except Exception as e:
             self.scenario_label.setText("—")
@@ -109,24 +105,20 @@ class _DiagWorker(QThread):
         self.done.emit(diag.format_text(diag.collect()))
 
 
-class DiagnosticsPage(QWidget):
+class DiagnosticsPage(Page):
     def __init__(self, parent=None):
         super().__init__(parent)
         root = QVBoxLayout(self)
         root.setContentsMargins(28, 24, 28, 24)
         root.setSpacing(12)
-
-        header = QLabel("Diagnostics")
-        header.setObjectName("appTitle")
-        header.setStyleSheet("padding: 0;")
-        root.addWidget(header)
-        sub = QLabel("Boot timing, failed units, SMART health, memory, disk, journal usage. Read-only.")
-        sub.setObjectName("subLabel")
-        root.addWidget(sub)
+        root.addLayout(self.header(
+            "Diagnostics",
+            "Boot timing, failed units, SMART health, memory, disk, journal usage. Read-only."))
 
         row = QHBoxLayout()
         self.run_btn = QPushButton("Run diagnostics")
         self.run_btn.setObjectName("accent")
+        self.run_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.run_btn.clicked.connect(self.run_diagnostics)
         row.addWidget(self.run_btn)
         row.addStretch(1)
@@ -137,11 +129,18 @@ class DiagnosticsPage(QWidget):
         self.output.setPlaceholderText("Press “Run diagnostics”…")
         root.addWidget(self.output, 1)
         self._worker = None
+        self._ran_once = False
+
+    def refresh(self):
+        # Auto-run once when the page is first shown.
+        if not self._ran_once:
+            self._ran_once = True
+            QTimer.singleShot(0, self.run_diagnostics)
 
     def run_diagnostics(self):
         self.run_btn.setEnabled(False)
         self.output.setPlainText("Collecting… (SMART may take a few seconds)")
-        self._worker = _DiagWorker()
+        self._worker = _DiagWorker(self)
         self._worker.done.connect(self._on_done)
         self._worker.start()
 

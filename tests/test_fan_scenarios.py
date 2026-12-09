@@ -1,6 +1,9 @@
+import json
 import sys
 from pathlib import Path
 from unittest import mock
+
+import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
@@ -77,6 +80,25 @@ def test_mid_range_is_auto():
     assert ec.fan_mode == FanMode.AUTO
 
 
+def test_governor_uses_gpu_temp():
+    gov, ec = governor_at(40)
+    ec.gpu_temp = 90  # GPU hotter than CPU
+    s = gov.apply_once()
+    assert s["target"] == "boost"
+    assert s["gpu_temp"] == 90
+    assert s["temp"] == 90
+
+
+def test_policy_validation_rejects_inverted_bands():
+    with pytest.raises(ValueError):
+        ThermalGovernor(ec=FakeEC(), policy={"cooler_boost_on": 50, "cooler_boost_off": 90})
+
+
+def test_policy_validation_rejects_unknown_keys():
+    with pytest.raises(ValueError):
+        ThermalGovernor(ec=FakeEC(), policy={"turbo_temp": 99})
+
+
 def _patched_manager(monkeypatch, tmp_path):
     cfg = tmp_path / "cfg"
     cfg.mkdir()
@@ -119,3 +141,31 @@ def test_apply_unknown_scenario(monkeypatch, tmp_path):
     mgr, _, _ = _patched_manager(monkeypatch, tmp_path)
     result = mgr.apply_scenario("does-not-exist")
     assert result["ok"] is False
+
+
+def test_unknown_keys_ignored_in_from_dict():
+    sc = ScenarioConfig.from_dict({
+        "name": "X", "shift_mode": "eco", "fan_mode": "auto",
+        "cooler_boost": False, "super_battery": False, "bogus_key": 1,
+    })
+    assert sc.name == "X"
+
+
+def test_bad_entry_does_not_wipe_custom_scenarios(monkeypatch, tmp_path):
+    cfg = tmp_path / "cfg"
+    cfg.mkdir()
+    (cfg / "scenarios.json").write_text(json.dumps({
+        "scenarios": [
+            {"name": "Good", "shift_mode": "eco", "fan_mode": "silent",
+             "cooler_boost": False, "super_battery": False},
+            {"name": "Bad", "shift_mode": "nonsense"},
+        ],
+        "active": None,
+    }))
+    monkeypatch.setattr(ScenarioManager, "CONFIG_DIR", cfg)
+    monkeypatch.setattr(ScenarioManager, "SCENARIOS_FILE", cfg / "scenarios.json")
+    monkeypatch.setattr(ScenarioManager, "ACTIVE_FILE", cfg / "active_scenario")
+    mgr = ScenarioManager(ec=mock.Mock(), power_ctrl=mock.Mock(), monitor=mock.Mock())
+    assert "good" in mgr.scenarios
+    assert "bad" not in mgr.scenarios
+    assert mgr._load_errors

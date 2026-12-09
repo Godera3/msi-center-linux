@@ -11,9 +11,13 @@ writes require root, so level changes are applied via pkexec.
 from __future__ import annotations
 
 import argparse
-import subprocess
 import sys
 from pathlib import Path
+
+try:
+    from .ec import pkexec_write
+except ImportError:  # run as a loose script
+    from msi_center_linux.ec import pkexec_write
 
 LED_DIR = Path("/sys/class/leds/msiacpi::kbd_backlight")
 BRIGHTNESS_PATH = LED_DIR / "brightness"
@@ -50,34 +54,16 @@ def level_label(level: int, max_level: int) -> str:
 
 
 def set_brightness(level: int) -> tuple[bool, str]:
-    """Apply brightness via pkexec (sysfs is root-writable)."""
+    """Apply brightness via the whitelisted pkexec helper (passwordless
+    once install.sh has run; prompts via pkexec+tee otherwise)."""
     max_level = read_max_brightness()
     if not 0 <= level <= max_level:
         return False, f"Brightness must be between 0 and {max_level}."
 
-    cmd = ["pkexec", "tee", str(BRIGHTNESS_PATH)]
     try:
-        proc = subprocess.run(
-            cmd,
-            input=f"{level}\n",
-            text=True,
-            capture_output=True,
-            timeout=60,
-        )
-    except FileNotFoundError:
-        return False, "pkexec not found; cannot request administrator access."
-    except subprocess.TimeoutExpired:
-        return False, "Authentication timed out."
-    except Exception as exc:  # pragma: no cover - defensive
-        return False, str(exc)
-
-    if proc.returncode != 0:
-        err = (proc.stderr or proc.stdout or "").strip()
-        if proc.returncode == 126:
-            return False, "Administrator access was denied."
-        if err:
-            return False, err
-        return False, f"Failed to set brightness (exit {proc.returncode})."
+        pkexec_write(BRIGHTNESS_PATH, str(level))
+    except RuntimeError as e:
+        return False, str(e)
 
     try:
         current = read_brightness()
@@ -171,6 +157,7 @@ def run_gui() -> int:
             self.slider.setSingleStep(1)
             self.slider.setPageStep(1)
             self.slider.valueChanged.connect(self._on_slider_changed)
+            self.slider.sliderReleased.connect(self._on_slider_released)
             card_layout.addWidget(self.slider)
 
             labels_row = QHBoxLayout()
@@ -226,11 +213,13 @@ def run_gui() -> int:
             self.slider.setEnabled(not self._busy)
 
         def _on_slider_changed(self, value: int) -> None:
-            # Debounce-free but explicit: apply on release via sliderReleased is nicer;
-            # to keep behavior predictable we apply on each change only when not busy.
             self.status_label.setText(
                 f"Selected: {value}/{self._max} ({level_label(value, self._max)})"
             )
+
+        def _on_slider_released(self) -> None:
+            # Apply on release so dragging does not fire a pkexec per step.
+            self._apply(self.slider.value())
 
         def _apply(self, level: int) -> None:
             if self._busy or not is_supported():

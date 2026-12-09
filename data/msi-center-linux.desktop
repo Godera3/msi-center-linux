@@ -1,0 +1,9 @@
+[Desktop Entry]
+Name=MSI Center
+Comment=Native Linux control panel for MSI laptops (scenarios, fan, battery, display)
+Exec=msi-center-gui
+Icon=msi-center-linux
+Terminal=false
+Type=Application
+Categories=System;Utility;
+Keywords=msi;fan;battery;performance;

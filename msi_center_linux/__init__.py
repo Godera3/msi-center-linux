@@ -9,6 +9,7 @@ from .monitor import HardwareMonitor
 from .keyboard import KeyboardBacklight
 from .scenarios import ScenarioManager
 from .color import ColorController
+from .display import DisplayController
 from .diagnostics import Diagnostics
 
 __all__ = [
@@ -19,7 +20,8 @@ __all__ = [
     'KeyboardBacklight',
     'ScenarioManager',
     'ColorController',
+    'DisplayController',
     'Diagnostics',
 ]
 
-__version__ = '1.0.0'
+__version__ = '2.0.0'

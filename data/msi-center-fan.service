@@ -4,6 +4,9 @@ After=multi-user.target
 
 [Service]
 Type=simple
+# Re-apply the saved scenario at boot ('-' = ignore failure when none is saved).
+# Runs as root, so EC writes go straight to sysfs without pkexec.
+ExecStartPre=-/usr/local/bin/msi-center-linux scenario --apply-active
 ExecStart=/usr/local/bin/msi-center-linux fan --watch
 Restart=on-failure
 RestartSec=5

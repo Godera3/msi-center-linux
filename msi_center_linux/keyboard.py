@@ -20,61 +20,63 @@ class BacklightLevel(IntEnum):
 class KeyboardBacklight:
     """Controls single-zone keyboard backlight via msiacpi LED interface."""
     
-    LED_PATH = Path("/sys/devices/platform/msi-ec/leds/msiacpi::kbd_backlight")
-    
+    LED_PATH = Path("/sys/class/leds/msiacpi::kbd_backlight")
+
     def __init__(self, ec: Optional[MSIECController] = None):
         self.ec = ec or MSIECController()
         if not self.LED_PATH.exists():
             raise RuntimeError("Keyboard backlight LED interface not found")
         self._max_brightness = int((self.LED_PATH / "max_brightness").read_text().strip())
-    
+
     @property
     def max_level(self) -> int:
         """Maximum brightness level (typically 3)."""
         return self._max_brightness
-    
+
     @property
-    def current_level(self) -> BacklightLevel:
-        """Get current backlight level."""
+    def current_level(self) -> int:
+        """Get current backlight level, clamped to the hardware range."""
         level = int((self.LED_PATH / "brightness").read_text().strip())
-        return BacklightLevel(level)
-    
-    def set_level(self, level: BacklightLevel) -> bool:
+        return max(0, min(level, self._max_brightness))
+
+    def set_level(self, level) -> bool:
         """
         Set keyboard backlight level (requires root).
-        Uses pkexec to write to sysfs.
+        Uses the whitelisted pkexec helper to write to sysfs.
         """
+        level = int(level)
         if not 0 <= level <= self._max_brightness:
             raise ValueError(f"Level must be 0-{self._max_brightness}, got {level}")
-        
-        pkexec_write(self.LED_PATH / "brightness", str(int(level)))
+
+        pkexec_write(self.LED_PATH / "brightness", str(level))
         return True
-    
-    def increase(self) -> BacklightLevel:
+
+    def increase(self) -> int:
         """Increase backlight by one level."""
-        new_level = min(self.current_level + 1, BacklightLevel(self._max_brightness))
+        new_level = min(self.current_level + 1, self._max_brightness)
         self.set_level(new_level)
         return new_level
-    
-    def decrease(self) -> BacklightLevel:
+
+    def decrease(self) -> int:
         """Decrease backlight by one level."""
-        new_level = max(self.current_level - 1, BacklightLevel.OFF)
+        new_level = max(self.current_level - 1, 0)
         self.set_level(new_level)
         return new_level
-    
-    def toggle(self) -> BacklightLevel:
-        """Toggle between off and last non-zero level."""
-        if self.current_level == BacklightLevel.OFF:
-            self.set_level(BacklightLevel.MEDIUM)
-            return BacklightLevel.MEDIUM
+
+    def toggle(self) -> int:
+        """Toggle between off and medium."""
+        if self.current_level == 0:
+            new_level = min(2, self._max_brightness)
         else:
-            self.set_level(BacklightLevel.OFF)
-            return BacklightLevel.OFF
-    
+            new_level = 0
+        self.set_level(new_level)
+        return new_level
+
     @property
     def is_on(self) -> bool:
-        return self.current_level != BacklightLevel.OFF
-    
+        return self.current_level != 0
+
     def __str__(self) -> str:
         level_names = {0: "Off", 1: "Low", 2: "Medium", 3: "High"}
-        return f"Keyboard Backlight: {level_names.get(self.current_level, 'Unknown')} ({self.current_level}/{self._max_brightness})"
+        cur = self.current_level
+        return f"Keyboard Backlight: {level_names.get(cur, 'Level %d' % cur)} ({cur}/{self._max_brightness})"

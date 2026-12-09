@@ -113,6 +113,7 @@ class PowerController:
         """
         if not (0 <= start < stop <= 100):
             return False, f"invalid thresholds start={start} stop={stop} (need 0 <= start < stop <= 100)"
+        tlp_err: Optional[str] = None
         try:
             subprocess.run(
                 ["pkexec", "tlp", "setcharge", str(start), str(stop), self.battery.name],
@@ -122,20 +123,25 @@ class PowerController:
         except FileNotFoundError:
             pass
         except subprocess.CalledProcessError as e:
-            detail = e.stderr.decode(errors='replace').strip() if e.stderr else str(e)
             # TLP present but refused (e.g. no MSI support) — fall through
-            tlp_err = detail
-        else:
-            tlp_err = None
+            tlp_err = e.stderr.decode(errors='replace').strip() if e.stderr else str(e)
         start_p = self.battery / "charge_control_start_threshold"
         stop_p = self.battery / "charge_control_end_threshold"
         if start_p.exists() and stop_p.exists():
             try:
                 from .ec import pkexec_write
-                pkexec_write(start_p, str(start))
-                pkexec_write(stop_p, str(stop))
-                return True, f"kernel thresholds set to {start}-{stop}%"
-            except RuntimeError as e:
+                # Write in an order that keeps start < end at every step,
+                # otherwise the kernel rejects the intermediate state.
+                cur_start = int(start_p.read_text().strip())
+                cur_stop = int(stop_p.read_text().strip())
+                if stop < cur_start:
+                    pkexec_write(stop_p, str(stop))
+                    pkexec_write(start_p, str(start))
+                else:
+                    pkexec_write(start_p, str(start))
+                    pkexec_write(stop_p, str(stop))
+                return True, f"kernel thresholds set to {start}-{stop}% on {self.battery.name}"
+            except (RuntimeError, ValueError) as e:
                 return False, str(e)
         return False, tlp_err or "platform exposes no arbitrary charge threshold (use super_battery for 80%)"
 
