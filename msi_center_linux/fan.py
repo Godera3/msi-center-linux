@@ -45,9 +45,24 @@ class ThermalGovernor:
         self.policy = dict(DEFAULT_POLICY)
         if policy:
             self.policy.update(policy)
+        unknown = set(self.policy) - set(DEFAULT_POLICY)
+        if unknown:
+            raise ValueError(f"unknown policy keys: {', '.join(sorted(unknown))}")
+        p = self.policy
+        if not (p["silent_max"] <= p["advanced_off"] <= p["advanced_on"]
+                <= p["cooler_boost_off"] <= p["cooler_boost_on"]):
+            raise ValueError(
+                "policy bands must satisfy silent_max <= advanced_off <= advanced_on "
+                f"<= cooler_boost_off <= cooler_boost_on, got {p}")
         self.quiet_when_cool = quiet_when_cool
         self.interval = interval
         self._stop = threading.Event()
+
+    def _peak_temp(self) -> int:
+        """Hottest of CPU and GPU — the GPU often leads on this hardware."""
+        t = self.ec.cpu_temp
+        gpu = getattr(self.ec, "gpu_temp", None)
+        return max(t, gpu) if gpu is not None else t
 
     def _target_state(self, temp: int) -> str:
         p = self.policy
@@ -74,7 +89,7 @@ class ThermalGovernor:
 
     def apply_once(self) -> Dict[str, Any]:
         """Evaluate once and apply. Returns a status dict."""
-        t = self.ec.cpu_temp
+        t = self._peak_temp()
         target = self._target_state(t)
 
         applied = False
@@ -108,7 +123,9 @@ class ThermalGovernor:
                 applied = True
 
         return {
-            "cpu_temp": t,
+            "cpu_temp": self.ec.cpu_temp,
+            "gpu_temp": getattr(self.ec, "gpu_temp", None),
+            "temp": t,
             "target": target,
             "changed": applied,
             "fan_mode": self.ec.fan_mode.value,

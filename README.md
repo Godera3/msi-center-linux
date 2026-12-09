@@ -13,7 +13,7 @@ Replaces the Windows MSI Center app with a lightweight Python CLI and PyQt6 GUI 
 | 3 | **Hardware Monitoring** | CPU/GPU temps, NVIDIA metrics, battery, fan RPM, watch mode |
 | 4 | **Battery / Charging** | 80% limit (Super Battery), custom thresholds via TLP, power profiles |
 | 5 | **Keyboard Backlight** | Single-zone `msiacpi::kbd_backlight` levels 0-3 |
-| 7 | **Display / Color** | X11 gamma presets (cool/warm/reading/night) via `xrandr`, DDC/CI via `ddcutil` (optional) |
+| 7 | **Display / Color** | Brightness via `intel_backlight`, output mode + refresh rate via `xrandr`, X11 gamma presets (cool/warm/reading/night), DDC/CI via `ddcutil` (optional) |
 | 9 | **EC Extras** | Fn/Win key swap, webcam toggle |
 | — | **GUI** | `msi-center-gui` — PyQt6 control panel (Dashboard, Performance, Battery, Keyboard, Display, Diagnostics) |
 | — | **Diagnostics** | Boot timing, failed systemd units, SMART health, memory, disk, journal usage (read-only) |
@@ -39,13 +39,16 @@ apps run as the user and elevate only the specific sysfs writes.
 ```bash
 git clone https://github.com/Godera3/msi-center-linux.git
 cd msi-center-linux
-sudo ./install.sh   # system-wide install + polkit rule for the EC-write helper
+sudo ./install.sh   # system-wide install, polkit rule, desktop entry, fan service
 ```
 
 `install.sh` installs the package system-wide (so the root fan service runs
-root-owned code), removes any user-site install that would shadow it, and
+root-owned code), removes any user-site install that would shadow it,
 installs the polkit rule that lets `msi-center-ec-write` run passwordless for
-whitelisted msi-ec attributes.
+whitelisted sysfs attributes (exact binary paths only — no suffix matching),
+installs the GUI desktop entry + icon, and enables `msi-center-fan.service`
+(thermal governor + re-applies the saved scenario at boot, running as root so
+EC writes need no pkexec).
 
 For development, an editable user-site install also works:
 
@@ -104,6 +107,12 @@ msi-center-linux color --status
 msi-center-linux color --preset warm
 msi-center-linux color --reset
 
+# Display brightness + output mode/refresh
+msi-center-linux display                  # status
+msi-center-linux display --brightness 60  # percent 1-100
+msi-center-linux display --list           # outputs and modes
+msi-center-linux display --set-mode --output HDMI-0 --mode 1920x1080 --rate 200
+
 # Read-only diagnostics (boot, failed units, SMART, memory, disk)
 msi-center-linux diagnostics
 
@@ -142,23 +151,27 @@ Stored in `~/.config/msi-center-linux/`:
 
 ```
 msi_center_linux/
-├── cli.py          # Main CLI entry point (ec/thermal/battery/fan/keyboard/scenario/monitor/color/diagnostics)
-├── ec.py           # Low-level msi-ec sysfs interface
-├── _ec_write.py    # Whitelisted root helper for polkit (only path polkit trusts)
-├── fan.py          # Thermal governor (hysteresis thresholds; msi-ec has no per-point curves)
-├── power.py        # Battery, charge limits, power profiles
+├── cli.py          # Main CLI entry point (ec/thermal/battery/fan/keyboard/scenario/monitor/color/display/diagnostics)
+├── ec.py           # Low-level msi-ec sysfs interface (root writes directly, else whitelisted pkexec helper)
+├── _ec_write.py    # Whitelisted root helper for polkit (exact paths only; polkit rule matches exact binary paths)
+├── fan.py          # Thermal governor (hysteresis on max(CPU,GPU) temp; msi-ec has no per-point curves)
+├── power.py        # Battery, charge limits (TLP or kernel sysfs), power profiles
 ├── monitor.py      # Aggregated hardware monitoring
 ├── keyboard.py     # Single-zone keyboard backlight
 ├── scenarios.py    # User scenario/profile management
 ├── color.py        # X11 gamma presets + DDC/CI (ddcutil)
+├── display.py      # Brightness (sysfs backlight) + output mode/refresh (xrandr)
 ├── diagnostics.py  # Read-only system diagnostics
 └── backlight_gui.py
 
 msi_center_gui/     # PyQt6 control panel (msi-center-gui)
-├── app.py          # Main window, sidebar navigation
-├── pages_monitor.py# Dashboard + Diagnostics pages
-├── pages_control.py# Performance / Battery / Keyboard / Display pages
-└── theme.py, widgets.py
+├── app.py              # Main window, sidebar navigation, status bar
+├── pages_monitor.py    # Dashboard (temp gauges, meters) + Diagnostics
+├── pages_performance.py# Scenarios, fan control, governor, EC toggles
+├── pages_battery.py    # Charge limit, health, power profile
+├── pages_keyboard.py   # Backlight levels
+├── pages_display.py    # Brightness, mode/refresh, gamma, DDC/CI
+└── theme.py, widgets.py   # Dark MSI-red theme, gauges, async-write workers
 
 data/               # polkit rule + example systemd unit for the fan governor
 tests/              # pytest suite (ec, fan/scenarios, power)

@@ -10,9 +10,10 @@ polkit.addRule(function(action, subject) {
     if (!subject.local || !subject.active) {
         return;
     }
+    // Exact paths only: a suffix match would whitelist any user-writable
+    // ~/bin/msi-center-ec-write and hand out passwordless root.
     if (program === "/usr/local/bin/msi-center-ec-write" ||
-        program === "/usr/bin/msi-center-ec-write" ||
-        program.endsWith("/bin/msi-center-ec-write")) {
+        program === "/usr/bin/msi-center-ec-write") {
         return polkit.Result.YES;
     }
 });

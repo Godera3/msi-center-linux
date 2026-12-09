@@ -13,7 +13,17 @@ from .power import PowerController
 from .monitor import HardwareMonitor
 from .keyboard import KeyboardBacklight, BacklightLevel
 from .color import ColorController, GAMMA_PRESETS
+from .display import DisplayController
 from .diagnostics import Diagnostics
+
+
+def str2bool(s: str) -> bool:
+    s = s.lower()
+    if s in ("1", "true", "on", "yes"):
+        return True
+    if s in ("0", "false", "off", "no"):
+        return False
+    raise argparse.ArgumentTypeError(f"expected true/false, got {s!r}")
 
 
 def cmd_ec(args) -> int:
@@ -68,7 +78,10 @@ def cmd_battery(args) -> int:
     power = PowerController()
 
     if args.charge_limit is not None:
-        ok, detail = power.set_charge_threshold(args.charge_start, args.charge_limit)
+        start = args.charge_start
+        if start is None:
+            start = max(0, args.charge_limit - 5)  # sensible default margin
+        ok, detail = power.set_charge_threshold(start, args.charge_limit)
         print(detail)
         return 0 if ok else 1
     elif args.super_battery is not None:
@@ -153,20 +166,20 @@ def cmd_fan(args) -> int:
 
 def cmd_keyboard(args) -> int:
     kb = KeyboardBacklight()
+    names = {0: "Off", 1: "Low", 2: "Medium", 3: "High"}
+
+    def label(level: int) -> str:
+        return f"{names.get(level, f'Level {level}')} ({level})"
 
     if args.level is not None:
-        level = BacklightLevel(args.level)
-        kb.set_level(level)
-        print(f"Backlight set to {level.name} ({int(level)})")
+        kb.set_level(BacklightLevel(args.level))
+        print(f"Backlight set to {label(int(args.level))}")
     elif args.increase:
-        level = kb.increase()
-        print(f"Backlight increased to {level.name} ({int(level)})")
+        print(f"Backlight increased to {label(kb.increase())}")
     elif args.decrease:
-        level = kb.decrease()
-        print(f"Backlight decreased to {level.name} ({int(level)})")
+        print(f"Backlight decreased to {label(kb.decrease())}")
     elif args.toggle:
-        level = kb.toggle()
-        print(f"Backlight toggled to {level.name} ({int(level)})")
+        print(f"Backlight toggled to {label(kb.toggle())}")
     else:
         print(kb)
     return 0
@@ -194,6 +207,16 @@ def cmd_scenario(args) -> int:
                 print(f"Failed to apply {args.apply}:")
                 for step, outcome in result["steps"].items():
                     print(f"  {step}: {outcome}")
+        return 0 if result["ok"] else 1
+    elif args.apply_active:
+        result = mgr.apply_active()
+        if args.json:
+            print(json.dumps(result, indent=2))
+        else:
+            if result["ok"]:
+                print(f"Applied active scenario: {mgr._active}")
+            else:
+                print(f"No active scenario applied: {result.get('error')}")
         return 0 if result["ok"] else 1
     elif args.status:
         status = mgr.get_status()
@@ -269,13 +292,21 @@ def cmd_color(args) -> int:
         print(detail)
         return 0 if ok else 1
     if args.ddc_set:
-        display, feature, value = args.ddc_set
-        ok, detail = cc.ddcutil_set(int(display), feature, int(value))
+        try:
+            display, feature, value = int(args.ddc_set[0]), args.ddc_set[1], int(args.ddc_set[2])
+        except ValueError:
+            print("error: --ddc-set DISPLAY and VALUE must be integers", file=sys.stderr)
+            return 2
+        ok, detail = cc.ddcutil_set(display, feature, value)
         print(detail)
         return 0 if ok else 1
     if args.ddc_get:
-        display, feature = args.ddc_get
-        out = cc.ddcutil_get(int(display), feature)
+        try:
+            display, feature = int(args.ddc_get[0]), args.ddc_get[1]
+        except ValueError:
+            print("error: --ddc-get DISPLAY must be an integer", file=sys.stderr)
+            return 2
+        out = cc.ddcutil_get(display, feature)
         print(out or "ddcutil unavailable or query failed")
         return 0
     print(cc.status())
@@ -292,6 +323,62 @@ def cmd_diagnostics(args) -> int:
     return 0
 
 
+def cmd_display(args) -> int:
+    dc = DisplayController()
+
+    if args.brightness is not None:
+        try:
+            pct = dc.set_brightness_percent(args.brightness)
+        except (RuntimeError, ValueError) as e:
+            print(f"error: {e}", file=sys.stderr)
+            return 1
+        print(f"Brightness set to {pct}% ({dc.brightness}/{dc.max_brightness})")
+        return 0
+
+    if args.set_mode:
+        if not args.output or not args.mode:
+            print("error: --set-mode needs --output NAME and --mode WxH (see --list)",
+                  file=sys.stderr)
+            return 2
+        try:
+            dc.set_mode(args.output, args.mode, args.rate)
+        except RuntimeError as e:
+            print(f"error: {e}", file=sys.stderr)
+            return 1
+        print(f"Set {args.output} to {args.mode}"
+              + (f" @ {args.rate:g} Hz" if args.rate else ""))
+        return 0
+
+    status = dc.status()
+    if args.json:
+        print(json.dumps(status, indent=2))
+        return 0
+    if args.list:
+        for o in status["outputs"]:
+            state = "connected" if o["connected"] else "disconnected"
+            prim = " (primary)" if o.get("primary") else ""
+            print(f"{o['name']}: {state}{prim}")
+            if o["connected"]:
+                for m in o["modes"]:
+                    flags = ("*" if m["current"] else " ") + ("+" if m["preferred"] else " ")
+                    print(f"    {m['mode']:<12} {m['rate']:7.2f} Hz  {flags}")
+        return 0
+    if status["backlight_device"]:
+        print(f"Brightness: {status['brightness_percent']}% "
+              f"({status['brightness']}/{status['max_brightness']} on {status['backlight_device']})")
+    else:
+        print("Brightness: no sysfs backlight device found")
+    outs = [o for o in status["outputs"] if o["connected"]]
+    if outs:
+        for o in outs:
+            cur = next((m for m in o["modes"] if m["current"]), None)
+            print(f"Output {o['name']}: " + (f"{cur['mode']} @ {cur['rate']:g} Hz" if cur else "?"))
+    else:
+        print("Outputs: xrandr unavailable or no connected outputs (Wayland?)")
+    print("Use --list for all modes, --brightness PCT, --set-mode with --output/--mode/--rate")
+    return 0
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(
         prog="msi-center-linux",
@@ -303,13 +390,10 @@ def main() -> int:
     p = sub.add_parser("ec", help="EC control (shift/fan modes, toggles)")
     p.add_argument("--shift-mode", choices=[m.value for m in ShiftMode])
     p.add_argument("--fan-mode", choices=[m.value for m in FanMode])
-    p.add_argument("--cooler-boost", type=lambda s: s.lower() in ("1", "true", "on", "yes"),
-                   help="true/false")
-    p.add_argument("--super-battery", type=lambda s: s.lower() in ("1", "true", "on", "yes"),
-                   help="true/false")
-    p.add_argument("--webcam", type=lambda s: s.lower() in ("1", "true", "on", "yes"),
-                   help="true/false")
-    p.add_argument("--fn-win-swap", type=lambda s: s.lower() in ("1", "true", "on", "yes"),
+    p.add_argument("--cooler-boost", type=str2bool, help="true/false")
+    p.add_argument("--super-battery", type=str2bool, help="true/false")
+    p.add_argument("--webcam", type=str2bool, help="true/false")
+    p.add_argument("--fn-win-swap", type=str2bool,
                    help="true=swap Fn/Win, false=factory order")
     p.set_defaults(func=cmd_ec)
 
@@ -320,9 +404,9 @@ def main() -> int:
     p = sub.add_parser("battery", help="Battery info and charge control")
     p.add_argument("--charge-limit", type=int, metavar="PCT",
                    help="set stop threshold %% (uses TLP if available, else kernel sysfs)")
-    p.add_argument("--charge-start", type=int, default=76,
-                   help="start threshold %% for --charge-limit (default 76)")
-    p.add_argument("--super-battery", type=lambda s: s.lower() in ("1", "true", "on", "yes"))
+    p.add_argument("--charge-start", type=int, default=None, metavar="PCT",
+                   help="start threshold %% for --charge-limit (default: limit-5)")
+    p.add_argument("--super-battery", type=str2bool)
     p.add_argument("--profile", choices=["performance", "balanced", "power-saver"])
     p.add_argument("--json", action="store_true")
     p.set_defaults(func=cmd_battery)
@@ -346,6 +430,8 @@ def main() -> int:
     p = sub.add_parser("scenario", help="User scenarios (MSI Center profiles)")
     p.add_argument("--list", action="store_true")
     p.add_argument("--apply", metavar="NAME")
+    p.add_argument("--apply-active", action="store_true",
+                   help="Re-apply the saved active scenario (used at boot)")
     p.add_argument("--status", action="store_true")
     p.add_argument("--json", action="store_true")
     p.set_defaults(func=cmd_scenario)
@@ -367,12 +453,29 @@ def main() -> int:
                    help="Write VCP feature, e.g. --ddc-set 1 10 50")
     p.set_defaults(func=cmd_color)
 
+    p = sub.add_parser("display", help="Brightness and output mode/refresh rate")
+    p.add_argument("--brightness", type=int, metavar="PCT", help="Set brightness 1-100 %%")
+    p.add_argument("--list", action="store_true", help="List outputs and their modes")
+    p.add_argument("--set-mode", action="store_true",
+                   help="Apply --output/--mode/--rate with xrandr")
+    p.add_argument("--output", help="xrandr output name, e.g. HDMI-0")
+    p.add_argument("--mode", help="mode, e.g. 1920x1080")
+    p.add_argument("--rate", type=float, help="refresh rate in Hz, e.g. 200")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=cmd_display)
+
     p = sub.add_parser("diagnostics", help="System diagnostics (boot, SMART, failed units)")
     p.add_argument("--json", action="store_true")
     p.set_defaults(func=cmd_diagnostics)
 
     args = parser.parse_args()
-    return args.func(args)
+    try:
+        return args.func(args)
+    except RuntimeError as e:
+        print(f"error: {e}", file=sys.stderr)
+        return 1
+    except KeyboardInterrupt:
+        return 130
 
 
 if __name__ == "__main__":

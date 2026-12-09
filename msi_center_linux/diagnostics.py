@@ -92,12 +92,12 @@ def collect() -> Dict[str, Any]:
 
 
 def _nvme_devices() -> List[str]:
+    import re
     devs = []
-    for root, _, files in os.walk("/dev"):
-        for f in files:
-            if f.startswith("nvme") and "n" in f and not any(c.isalpha() for c in f.split("n", 1)[1]):
-                devs.append(os.path.join(root, f))
-        break
+    for f in os.listdir("/dev"):
+        # whole disks only: nvme0n1 yes, nvme0n1p1 (partition) no
+        if re.fullmatch(r"nvme\d+n\d+", f):
+            devs.append(os.path.join("/dev", f))
     return sorted(set(devs)) or ["/dev/nvme0n1"]
 
 

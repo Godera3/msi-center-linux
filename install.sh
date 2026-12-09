@@ -4,8 +4,9 @@
 #   (system-wide, not user-site, so the root fan service runs root-owned code)
 # - Removes any user-site install, which would shadow /usr/local/bin in PATH
 # - After `git pull`, re-run this script to refresh the installed copy
-# - Installs the polkit rule so the helper runs without a password prompt
-# - Optionally installs the thermal governor as a systemd service
+# - Installs the polkit rule so the whitelisted helper runs passwordless
+# - Installs the GUI desktop entry + icon
+# - Installs and enables the thermal governor systemd service (runs as root)
 set -euo pipefail
 
 if [[ $EUID -ne 0 ]]; then
@@ -21,16 +22,28 @@ sudo -u "$REAL_USER" pip uninstall -y msi-center-linux 2>/dev/null || true
 echo "== Installing package (system-wide) =="
 pip3 install --break-system-packages .
 
-echo "== Installing polkit rule =="
+echo "== Installing polkit rule (passwordless whitelisted EC writes) =="
 install -d /etc/polkit-1/rules.d
 install -m 0644 data/50-msi-center-linux.rules /etc/polkit-1/rules.d/50-msi-center-linux.rules
 
+echo "== Installing desktop entry + icon =="
+install -d /usr/share/applications /usr/share/icons/hicolor/scalable/apps
+install -m 0644 data/msi-center-linux.desktop /usr/share/applications/msi-center-linux.desktop
+install -m 0644 data/msi-center-linux.svg /usr/share/icons/hicolor/scalable/apps/msi-center-linux.svg
+
+echo "== Installing + enabling the thermal governor service =="
+install -m 0644 data/msi-center-fan.service /etc/systemd/system/msi-center-fan.service
+systemctl daemon-reload
+systemctl enable --now msi-center-fan.service
+
+echo
 echo "== Done =="
+echo "GUI:        msi-center-gui   (or the MSI Center desktop entry)"
+echo "CLI:        msi-center-linux <ec|thermal|battery|fan|keyboard|scenario|monitor|color|display|diagnostics>"
+echo "Governor:   systemctl status msi-center-fan.service"
 echo
-echo "Optional: enable the thermal governor as a system service (runs as root):"
-echo "  sudo cp data/msi-center-fan.service /etc/systemd/system/"
-echo "  sudo systemctl daemon-reload && sudo systemctl enable --now msi-center-fan.service"
-echo
-echo "Notes:"
-echo "  - The polkit rule only trusts the whitelisted helper (msi-center-ec-write)."
-echo "  - Removing: sudo rm /etc/polkit-1/rules.d/50-msi-center-linux.rules"
+echo "Uninstall:"
+echo "  pip3 uninstall -y msi-center-linux"
+echo "  rm /etc/polkit-1/rules.d/50-msi-center-linux.rules"
+echo "  systemctl disable --now msi-center-fan.service && rm /etc/systemd/system/msi-center-fan.service"
+echo "  rm /usr/share/applications/msi-center-linux.desktop /usr/share/icons/hicolor/scalable/apps/msi-center-linux.svg"

@@ -15,12 +15,15 @@ Attribute semantics verified against the msi-ec 0.13 source
 - fw_version / fw_release_date: read-only
 """
 
+import os
 import shutil
 import subprocess
 from pathlib import Path
 from typing import List, Optional
 from dataclasses import dataclass
 from enum import Enum
+
+from ._ec_write import classify
 
 MSI_EC_BASE = Path("/sys/devices/platform/msi-ec")
 
@@ -45,28 +48,42 @@ class ThermalData:
     gpu_fan_rpm: int
 
 
-def pkexec_write(path: Path, value: str) -> None:
-    """Write a value to a root-owned sysfs file via pkexec.
+def pkexec_write(path: Path, value: str, timeout: float = 60.0) -> None:
+    """Write a value to a root-owned sysfs file.
 
-    Prefers the whitelisted helper (msi-center-ec-write) so the polkit
-    rule can grant passwordless access to exactly these writes. Falls
-    back to pkexec+tee (which will prompt) when the helper is not
-    installed, e.g. running from a source checkout.
+    Root (e.g. the systemd fan service) writes directly. Otherwise the
+    whitelisted helper (msi-center-ec-write) is used when the target is
+    on its whitelist, so the polkit rule grants passwordless access to
+    exactly those writes. Anything else falls back to pkexec+tee, which
+    will prompt for a password.
     """
+    path = Path(path)
+    value = str(value)
+
+    if os.geteuid() == 0:
+        try:
+            path.write_text(value)
+        except OSError as e:
+            raise RuntimeError(f"Failed to write {path}: {e}") from e
+        return
+
     helper = shutil.which("msi-center-ec-write")
-    cmd = (["pkexec", helper, str(path), str(value)]
-           if helper else ["pkexec", "tee", str(path)])
     try:
-        if helper:
-            result = subprocess.run(cmd, capture_output=True)
+        if helper and classify(str(path), value) is not None:
+            cmd = ["pkexec", helper, str(path), value]
+            result = subprocess.run(cmd, capture_output=True, timeout=timeout)
         else:
-            result = subprocess.run(cmd, input=str(value).encode(),
-                                    capture_output=True)
-    except subprocess.CalledProcessError as e:
-        detail = e.stderr.decode(errors="replace").strip() if e.stderr else str(e)
-        raise RuntimeError(f"Failed to write {path}: {detail}") from e
+            cmd = ["pkexec", "tee", str(path)]
+            result = subprocess.run(cmd, input=value.encode(), capture_output=True,
+                                    timeout=timeout)
+    except FileNotFoundError:
+        raise RuntimeError("pkexec is not installed — cannot elevate sysfs writes")
+    except subprocess.TimeoutExpired:
+        raise RuntimeError(f"Timed out writing {path} (polkit agent did not answer)")
+
     if result.returncode != 0:
-        detail = result.stderr.decode(errors="replace").strip() if result.stderr else f"exit {result.returncode}"
+        detail = (result.stderr.decode(errors="replace").strip()
+                  if result.stderr else f"exit {result.returncode}")
         raise RuntimeError(f"Failed to write {path}: {detail}")
 
 

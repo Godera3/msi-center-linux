@@ -4,6 +4,7 @@ Aggregates data from msi-ec, hwmon, nvidia-smi, and other sources.
 """
 
 import subprocess
+import time
 
 from pathlib import Path
 from typing import Optional, Dict, List, Any
@@ -164,13 +165,16 @@ class HardwareMonitor:
             
             # Read frequencies
             frequencies = []
-            for cpu in range(16):  # Support up to 16 cores
-                freq_file = Path(f"/sys/devices/system/cpu/cpu{cpu}/cpufreq/scaling_cur_freq")
-                if freq_file.exists():
-                    try:
-                        frequencies.append(int(freq_file.read_text().strip()) // 1000)  # kHz to MHz
-                    except Exception:
-                        pass
+            cpu_base = Path("/sys/devices/system/cpu")
+            freq_files = sorted(
+                cpu_base.glob("cpu[0-9]*/cpufreq/scaling_cur_freq"),
+                key=lambda p: int(p.parts[-3][3:]),
+            )
+            for freq_file in freq_files:
+                try:
+                    frequencies.append(int(freq_file.read_text().strip()) // 1000)  # kHz to MHz
+                except Exception:
+                    pass
             
             # Per-core utilization as a delta over ~150ms (not the since-boot average)
             utilizations = _sample_cpu_utilization()

@@ -33,6 +33,8 @@ class ScenarioConfig:
         data = data.copy()
         data.pop("fan_curve", None)      # legacy key, curves are gone
         data.pop("charge_limit", None)   # super_battery covers the 80% limit
+        known = {f.name for f in cls.__dataclass_fields__.values()}
+        data = {k: v for k, v in data.items() if k in known}  # ignore unknown keys
         data["shift_mode"] = ShiftMode(data["shift_mode"])
         data["fan_mode"] = FanMode(data["fan_mode"])
         return cls(**data)
@@ -100,16 +102,22 @@ class ScenarioManager:
 
     def _load_scenarios(self) -> None:
         self._scenarios = DEFAULT_SCENARIOS.copy()
+        self._load_errors: list = []
         if self.SCENARIOS_FILE.exists():
             try:
                 with open(self.SCENARIOS_FILE) as f:
                     data = json.load(f)
-                for sc_data in data.get("scenarios", []):
+            except Exception as e:
+                self._load_errors.append(f"scenarios.json unreadable: {e}")
+                data = {}
+            # One malformed entry must not drop every custom scenario.
+            for sc_data in data.get("scenarios", []):
+                try:
                     sc = ScenarioConfig.from_dict(sc_data)
                     self._scenarios[sc.name.lower().replace(" ", "_")] = sc
-                self._active = data.get("active")
-            except Exception:
-                pass
+                except Exception as e:
+                    self._load_errors.append(f"skipped scenario entry: {e}")
+            self._active = data.get("active")
         if self.ACTIVE_FILE.exists():
             try:
                 self._active = self.ACTIVE_FILE.read_text().strip()
@@ -118,8 +126,11 @@ class ScenarioManager:
 
     def _save_scenarios(self) -> None:
         self.CONFIG_DIR.mkdir(parents=True, exist_ok=True)
-        custom = [s for s in self._scenarios.values()
-                  if s.name.lower().replace(" ", "_") not in DEFAULT_SCENARIOS]
+        # Persist every scenario that is not a stock default, including
+        # user overrides of a default scenario (config differs).
+        custom = [s for key, s in self._scenarios.items()
+                  if key not in DEFAULT_SCENARIOS
+                  or s.to_dict() != DEFAULT_SCENARIOS[key].to_dict()]
         data = {
             "scenarios": [s.to_dict() for s in custom],
             "active": self._active,
