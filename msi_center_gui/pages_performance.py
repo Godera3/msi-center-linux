@@ -1,101 +1,121 @@
-"""Performance page: scenarios, fan control, EC toggles."""
+"""Performance page: scenario tiles, fan control, governor band, EC toggles."""
 
 import threading
 
 from PyQt6.QtCore import pyqtSignal
-from PyQt6.QtWidgets import QVBoxLayout, QLabel, QButtonGroup
+from PyQt6.QtWidgets import QVBoxLayout, QHBoxLayout, QGridLayout, QLabel
 
 from msi_center_linux.ec import FanMode
 from msi_center_linux.scenarios import create_default_manager
 from msi_center_linux.fan import ThermalGovernor
 
-from .widgets import Card, Page, hrow, make_toggle, make_pill
+from .widgets import (
+    Card, Page, ScenarioTile, SegmentedControl, Switch, GovernorBand, make_chip,
+)
+
+SCENARIO_KEYS = ("extreme_performance", "balanced", "silent", "super_battery")
+SCENARIO_GLYPHS = {
+    "extreme_performance": "⚡",
+    "balanced": "⚖",
+    "silent": "☾",
+    "super_battery": "▮",
+}
+
+# Zones drawn on the band: the governor's temperature steps.
+GOVERNOR_THRESHOLDS = (55, 68, 75, 78, 85)
 
 
 class PerformancePage(Page):
     governor_update = pyqtSignal(str)
+    governor_temp = pyqtSignal(float)
 
     def __init__(self, parent=None):
         super().__init__(parent)
         self.governor_update.connect(self._set_governor_status)
+        self.governor_temp.connect(self._on_governor_temp)
         self.mgr = create_default_manager()
         self.ec = self.mgr.ec
+        self._governor = None
+        self._governor_thread = None
+
         root = QVBoxLayout(self)
         root.setContentsMargins(28, 24, 28, 24)
         root.setSpacing(14)
         root.addLayout(self.header("Performance", "Scenarios, fan control, and EC toggles"))
 
-        # ── scenario pills ──
+        # ── row 1: scenarios (left) | fan + EC (right) ──
+        row1 = QHBoxLayout()
+        row1.setSpacing(14)
+
         sc_card = Card("User scenario")
-        row = hrow()
-        self.scenario_buttons = {}
-        for key in ("extreme_performance", "balanced", "silent", "super_battery"):
+        grid = QGridLayout()
+        grid.setSpacing(12)
+        self.scenario_tiles = {}
+        for i, key in enumerate(SCENARIO_KEYS):
             sc = self.mgr.scenarios[key]
-            b = make_pill(sc.name)
-            b.setToolTip(sc.description)
-            b.clicked.connect(lambda checked=False, k=key: self.apply_scenario(k))
-            row.addWidget(b)
-            self.scenario_buttons[key] = b
-        row.addStretch(1)
-        sc_card.body().addLayout(row)
+            tile = ScenarioTile(SCENARIO_GLYPHS.get(key, "●"), sc.name, sc.description)
+            tile.setToolTip(sc.description)
+            tile.clicked.connect(lambda k=key: self.apply_scenario(k))
+            grid.addWidget(tile, i // 2, i % 2)
+            self.scenario_tiles[key] = tile
+        grid.setColumnStretch(0, 1)
+        grid.setColumnStretch(1, 1)
+        sc_card.body().addLayout(grid, 1)
         self.scenario_status = QLabel("")
         self.scenario_status.setObjectName("subLabel")
+        self.scenario_status.setWordWrap(True)
         sc_card.body().addWidget(self.scenario_status)
-        root.addWidget(sc_card)
+        row1.addWidget(sc_card, 5)
+        right = QVBoxLayout()
+        right.setSpacing(14)
 
-        # ── fan control ──
         fan_card = Card("Fan control")
-        fan_row = hrow()
-        self.fan_group = QButtonGroup(self)
-        self.fan_group.setExclusive(True)
-        self.fan_buttons = {}
-        for mode in (FanMode.AUTO, FanMode.SILENT, FanMode.ADVANCED):
-            b = make_toggle(mode.value.capitalize())
-            self.fan_group.addButton(b)
-            self.fan_buttons[mode] = b
-            b.clicked.connect(lambda checked=False, m=mode: self.set_fan_mode(m))
-            fan_row.addWidget(b)
-        fan_row.addStretch(1)
-        fan_card.body().addLayout(fan_row)
+        self.fan_seg = SegmentedControl([
+            (FanMode.AUTO, "Auto"),
+            (FanMode.SILENT, "Silent"),
+            (FanMode.ADVANCED, "Advanced"),
+        ])
+        self.fan_seg.changed.connect(self.set_fan_mode)
+        seg_row = QHBoxLayout()
+        seg_row.addWidget(self.fan_seg)
+        seg_row.addStretch(1)
+        fan_card.body().addLayout(seg_row)
+        self.boost_sw = Switch("Cooler Boost")
+        self.boost_sw.clicked.connect(self.toggle_boost)
+        fan_card.body().addWidget(self.boost_sw)
+        right.addWidget(fan_card)
 
-        boost_row = hrow()
-        self.boost_btn = make_toggle("Cooler Boost")
-        self.boost_btn.clicked.connect(lambda c: self.toggle_boost(c))
-        boost_row.addWidget(self.boost_btn)
-        self.governor_btn = make_toggle("Thermal governor")
-        self.governor_btn.setToolTip(
-            "Poll temperatures and step fan mode + cooler boost automatically. "
-            "The msi-center-fan systemd service runs this at boot.")
-        self.governor_btn.clicked.connect(lambda c: self.toggle_governor(c))
+        ec_card = Card("Embedded controller")
+        self.fw_chip = make_chip("FW —")
+        ec_card.add_header_widget(self.fw_chip)
+        self.webcam_sw = Switch("Webcam enabled")
+        self.webcam_sw.clicked.connect(self.toggle_webcam)
+        self.swap_sw = Switch("Swap Fn / Win keys")
+        self.swap_sw.clicked.connect(self.toggle_swap)
+        ec_card.body().addWidget(self.webcam_sw)
+        ec_card.body().addWidget(self.swap_sw)
+        right.addWidget(ec_card)
+        right.addStretch(1)
+        row1.addLayout(right, 4)
+        root.addLayout(row1)
+
+        # ── row 2: governor band (full width so every threshold label fits) ──
+        gov_card = Card("Thermal governor")
         self.governor_status = QLabel("off")
         self.governor_status.setObjectName("subLabel")
-        boost_row.addWidget(self.governor_btn)
-        boost_row.addWidget(self.governor_status)
-        boost_row.addStretch(1)
-        fan_card.body().addLayout(boost_row)
-        root.addWidget(fan_card)
-        self._build_ec_card(root)
+        gov_card.add_header_widget(self.governor_status)
+        self.governor_sw = Switch("Auto")
+        self.governor_sw.setToolTip(
+            "Poll temperatures and step fan mode + cooler boost automatically. "
+            "The msi-center-fan systemd service runs this at boot.")
+        self.governor_sw.clicked.connect(self.toggle_governor)
+        gov_card.add_header_widget(self.governor_sw)
+        self.band = GovernorBand(GOVERNOR_THRESHOLDS)
+        gov_card.body().addWidget(self.band)
+        root.addWidget(gov_card)
+
         root.addStretch(1)
-        self._governor = None
-        self._governor_thread = None
         self.refresh()
-
-    def _build_ec_card(self, root):
-        ec_card = Card("Embedded controller")
-        ec_row = hrow()
-        self.webcam_btn = make_toggle("Webcam enabled")
-        self.webcam_btn.clicked.connect(lambda c: self.toggle_webcam(c))
-        self.swap_btn = make_toggle("Swap Fn / Win keys")
-        self.swap_btn.clicked.connect(lambda c: self.toggle_swap(c))
-        ec_row.addWidget(self.webcam_btn)
-        ec_row.addWidget(self.swap_btn)
-        ec_row.addStretch(1)
-        ec_card.body().addLayout(ec_row)
-        self.fw_label = QLabel("")
-        self.fw_label.setObjectName("subLabel")
-        ec_card.body().addWidget(self.fw_label)
-        root.addWidget(ec_card)
-
     # ── actions: every EC write runs in a worker so pkexec never freezes the UI ──
     def apply_scenario(self, key):
         self.async_write(lambda: self.mgr.apply_scenario(key), self.scenario_status,
@@ -133,12 +153,16 @@ class PerformancePage(Page):
                 self._governor.stop()
                 self._governor = None
             self.governor_status.setText("off")
-
+    # runs on the governor thread: only emit signals here, never touch widgets
     def _on_governor(self, status):
         if "error" in status:
             self.governor_update.emit(f"error: {status['error']}")
-        else:
-            self.governor_update.emit(f"{status.get('temp', status['cpu_temp'])}°C → {status['target']}")
+            return
+        temp = status.get("temp")
+        if temp is None:
+            return
+        self.governor_update.emit(f"{temp}°C → {status.get('target', '?')}")
+        self.governor_temp.emit(float(temp))
 
     def _set_governor_status(self, text):
         try:
@@ -146,17 +170,30 @@ class PerformancePage(Page):
         except RuntimeError:
             pass
 
+    def _on_governor_temp(self, temp):
+        try:
+            self.band.set_temp(temp)
+        except RuntimeError:
+            pass
+
     def refresh(self):
         try:
-            fan = self.ec.fan_mode
-            for mode, btn in self.fan_buttons.items():
-                btn.setChecked(mode == fan)
-            self.boost_btn.setChecked(self.ec.cooler_boost)
-            self.webcam_btn.setChecked(self.ec.webcam_enabled)
-            self.swap_btn.setChecked(self.ec.fn_win_swapped)
-            self.fw_label.setText(f"EC firmware {self.ec.fw_version} · {self.ec.fw_release_date}")
+            self.fan_seg.set_value(self.ec.fan_mode)
+            self.boost_sw.setChecked(self.ec.cooler_boost)
+            self.webcam_sw.setChecked(self.ec.webcam_enabled)
+            self.swap_sw.setChecked(self.ec.fn_win_swapped)
+            self.fw_chip.setText(f"FW {self.ec.fw_version}")
+            self.fw_chip.setToolTip(f"EC firmware released {self.ec.fw_release_date}")
             active = self.mgr._active
-            for key, btn in self.scenario_buttons.items():
-                btn.setChecked(key == active)
+            for key, tile in self.scenario_tiles.items():
+                tile.set_active(key == active)
+            self.band.set_temp(self.ec.cpu_temp)
         except Exception as e:
             self.scenario_status.setText(f"EC read error: {e}")
+
+    def shutdown(self):
+        """Stop the governor thread too, then the usual page workers."""
+        if self._governor:
+            self._governor.stop()
+            self._governor = None
+        super().shutdown()
