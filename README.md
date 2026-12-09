@@ -171,7 +171,8 @@ msi_center_gui/     # PyQt6 control panel (msi-center-gui)
 ├── pages_battery.py    # Charge limit, health, power profile
 ├── pages_keyboard.py   # Backlight levels
 ├── pages_display.py    # Brightness, mode/refresh, gamma, DDC/CI
-└── theme.py, widgets.py   # Dark MSI-red theme, gauges, async-write workers
+└── theme.py, widgets.py   # Design tokens + stylesheet; animated gauges/rings/switches,
+                           # scenario tiles, governor band, toasts, async-write workers
 
 data/               # polkit rule + example systemd unit for the fan governor
 tests/              # pytest suite (ec, fan/scenarios, power)
