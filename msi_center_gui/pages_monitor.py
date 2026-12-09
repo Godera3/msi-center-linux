@@ -142,6 +142,7 @@ class DiagnosticsPage(Page):
         self.output.setPlainText("Collecting… (SMART may take a few seconds)")
         self._worker = _DiagWorker(self)
         self._worker.done.connect(self._on_done)
+        self._workers.append(self._worker)  # so Page.shutdown() can stop it
         self._worker.start()
 
     def _on_done(self, text: str):

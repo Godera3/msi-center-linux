@@ -242,3 +242,12 @@ class Page(QWidget):
 
     def refresh(self):
         pass
+
+    def shutdown(self):
+        """Stop background workers before the window is destroyed."""
+        for w in self._workers:
+            if w.isRunning():
+                w.wait(3000)
+                if w.isRunning():
+                    w.terminate()
+        self._workers.clear()
