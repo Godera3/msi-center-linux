@@ -1,3 +1,3 @@
 """MSI Center for Linux — graphical interface."""
 
-__version__ = "1.0.0"
+from msi_center_linux import __version__

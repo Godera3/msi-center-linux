@@ -124,6 +124,15 @@ class MainWindow(QMainWindow):
             except Exception:
                 pass
 
+    def closeEvent(self, event):
+        # Stop page workers (diagnostics collector etc.) or Qt aborts on teardown.
+        for i in range(self.stack.count()):
+            page = self.stack.widget(i)
+            shutdown = getattr(page, "shutdown", None)
+            if callable(shutdown):
+                shutdown()
+        super().closeEvent(event)
+
 
 def main():
     app = QApplication(sys.argv)
