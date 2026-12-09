@@ -138,6 +138,10 @@ def main():
     app = QApplication(sys.argv)
     app.setApplicationName("msi-center-linux")
     app.setDesktopFileName("msi-center-linux")
+    from PyQt6.QtGui import QIcon
+    icon = QIcon("/usr/share/pixmaps/msi-center-linux.png")
+    if not icon.isNull():
+        app.setWindowIcon(icon)
     win = MainWindow()
     win.show()
     sys.exit(app.exec())

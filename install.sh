@@ -27,9 +27,11 @@ install -d /etc/polkit-1/rules.d
 install -m 0644 data/50-msi-center-linux.rules /etc/polkit-1/rules.d/50-msi-center-linux.rules
 
 echo "== Installing desktop entry + icon =="
-install -d /usr/share/applications /usr/share/icons/hicolor/scalable/apps
+install -d /usr/share/applications /usr/share/pixmaps /usr/share/icons/hicolor/512x512/apps
 install -m 0644 data/msi-center-linux.desktop /usr/share/applications/msi-center-linux.desktop
-install -m 0644 data/msi-center-linux.svg /usr/share/icons/hicolor/scalable/apps/msi-center-linux.svg
+# user's MSI logo (1200x1200 PNG): pixmaps for generic lookup, hicolor 512 dir so themes scale it
+install -m 0644 data/msi-center-linux-icon.png /usr/share/pixmaps/msi-center-linux.png
+install -m 0644 data/msi-center-linux-icon.png /usr/share/icons/hicolor/512x512/apps/msi-center-linux.png
 
 echo "== Installing + enabling the thermal governor service =="
 install -m 0644 data/msi-center-fan.service /etc/systemd/system/msi-center-fan.service
@@ -46,4 +48,4 @@ echo "Uninstall:"
 echo "  pip3 uninstall -y msi-center-linux"
 echo "  rm /etc/polkit-1/rules.d/50-msi-center-linux.rules"
 echo "  systemctl disable --now msi-center-fan.service && rm /etc/systemd/system/msi-center-fan.service"
-echo "  rm /usr/share/applications/msi-center-linux.desktop /usr/share/icons/hicolor/scalable/apps/msi-center-linux.svg"
+echo "  rm /usr/share/applications/msi-center-linux.desktop /usr/share/pixmaps/msi-center-linux.png /usr/share/icons/hicolor/512x512/apps/msi-center-linux.png"
