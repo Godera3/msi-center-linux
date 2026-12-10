@@ -85,6 +85,9 @@ class HardwareMonitor:
         self.power = power or PowerController(self.ec)
         self._nvidia_available = self._check_nvidia()
         self._hwmon_paths = self._find_hwmon()
+        # nvidia-smi takes ~100-300 ms per call; caching keeps the GUI thread
+        # (2 s refresh) from stuttering the whole desktop.
+        self._gpu_cache: tuple = (0.0, None)  # (timestamp, GPUMetrics|None)
     
     def _check_nvidia(self) -> bool:
         """Check if nvidia-smi is available."""
@@ -108,13 +111,36 @@ class HardwareMonitor:
                         hwmon["cpu"] = hw
                     elif "nvidia" in name or "gpu" in name:
                         hwmon["gpu"] = hw
+                    elif "msi" in name:
+                        hwmon["msi"] = hw  # msi_wmi_platform: real fan RPM inputs
         return hwmon
+
+    def _msi_fan_rpms(self) -> tuple:
+        """CPU and GPU fan RPM from msi_wmi_platform hwmon.
+        On MS-1585: fan1 = CPU fan, fan2 = GPU fan.
+        Returns (cpu_fan_rpm, gpu_fan_rpm) with 0 for unavailable."""
+        hw = self._hwmon_paths.get("msi")
+        cpu_rpm = gpu_rpm = 0
+        if hw:
+            try:
+                fan1 = hw / "fan1_input"
+                fan2 = hw / "fan2_input"
+                if fan1.exists():
+                    cpu_rpm = int(fan1.read_text().strip())
+                if fan2.exists():
+                    gpu_rpm = int(fan2.read_text().strip())
+            except Exception:
+                pass
+        return cpu_rpm, gpu_rpm
     
     def get_gpu_metrics(self) -> Optional[GPUMetrics]:
-        """Get NVIDIA GPU metrics via nvidia-smi."""
+        """Get NVIDIA GPU metrics via nvidia-smi (cached 10 s)."""
         if not self._nvidia_available:
             return None
-        
+        import time
+        ts, cached = self._gpu_cache
+        if cached is not None and time.time() - ts < 10.0:
+            return cached
         try:
             # Query all metrics in one call
             result = subprocess.run([
@@ -124,17 +150,21 @@ class HardwareMonitor:
             ], capture_output=True, text=True, check=True, timeout=2)
             
             vals = result.stdout.strip().split(", ")
-            return GPUMetrics(
-                temperature=int(vals[0]),
-                utilization=int(vals[1]),
-                memory_used=int(vals[2]),
-                memory_total=int(vals[3]),
-                power_draw=float(vals[4]),
-                power_limit=float(vals[5]),
-                clock_graphics=int(vals[6]),
-                clock_memory=int(vals[7]),
-                fan_speed=int(vals[8].replace("%", "")) if vals[8] != "N/A" else 0,
+            def parse_val(v, default, conv):
+                return conv(v) if v not in ("N/A", "[N/A]") else default
+            metrics = GPUMetrics(
+                temperature=parse_val(vals[0], 0, int),
+                utilization=parse_val(vals[1], 0, int),
+                memory_used=parse_val(vals[2], 0, int),
+                memory_total=parse_val(vals[3], 0, int),
+                power_draw=parse_val(vals[4], 0.0, float),
+                power_limit=parse_val(vals[5], 0.0, float),
+                clock_graphics=parse_val(vals[6], 0, int),
+                clock_memory=parse_val(vals[7], 0, int),
+                fan_speed=parse_val(vals[8].replace("%", ""), 0, int),
             )
+            self._gpu_cache = (time.time(), metrics)
+            return metrics
         except Exception:
             return None
     
@@ -215,17 +245,19 @@ class HardwareMonitor:
         gpu = self.get_gpu_metrics()
         cpu = self.get_cpu_metrics()
         
+        cpu_fan_rpm, gpu_fan_rpm = self._msi_fan_rpms()
         return {
             "cpu": {
                 "temp": thermal.cpu_temp,
-                "fan_rpm": thermal.cpu_fan_rpm,
+                "fan_rpm": cpu_fan_rpm if cpu_fan_rpm > 0 else thermal.cpu_fan_rpm,
                 "core_temps": cpu.core_temps if cpu else [],
                 "frequencies": cpu.frequency if cpu else [],
                 "utilization": cpu.utilization if cpu else [],
             },
             "gpu": {
                 "temp": thermal.gpu_temp,
-                "fan_rpm": thermal.gpu_fan_rpm,
+                "fan_rpm": gpu_fan_rpm if gpu_fan_rpm > 0 else thermal.gpu_fan_rpm,
+                "fan_pct": gpu.fan_speed if gpu else None,
                 "nvidia_temp": gpu.temperature if gpu else None,
                 "utilization": gpu.utilization if gpu else None,
                 "memory_used": gpu.memory_used if gpu else None,

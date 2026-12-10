@@ -119,6 +119,13 @@ class DisplayPage(Page):
         self.gamma_status.setObjectName("subLabel")
         self.gamma_status.setWordWrap(True)
         card.body().addWidget(self.gamma_status)
+        # Note: xrandr gamma changes may cause a brief display flicker on some systems.
+        # This is a known X11 limitation; ICC color management (colord) avoids it.
+        note = QLabel("Note: xrandr gamma changes may cause a brief flicker. "
+                      "For flicker-free color management, use ICC profiles with colord.")
+        note.setObjectName("subLabel")
+        note.setWordWrap(True)
+        card.body().addWidget(note)
         root.addWidget(card)
 
     def _build_ddc_card(self, root):

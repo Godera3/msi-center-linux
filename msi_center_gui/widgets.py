@@ -142,6 +142,61 @@ def make_chip(text: str = "") -> QLabel:
     return c
 
 
+class ExpandableCard(QFrame):
+    """Card with a collapsible content area."""
+    
+    def __init__(self, title: str = "", expanded: bool = True, parent=None):
+        super().__init__(parent)
+        self.setObjectName("card")
+        self._layout = QVBoxLayout(self)
+        self._layout.setContentsMargins(0, 0, 0, 0)
+        self._layout.setSpacing(0)
+        self._expanded = expanded
+        
+        # Header
+        self.header = QWidget()
+        self.header.setObjectName("expandableHeader")
+        self.header.setCursor(Qt.CursorShape.PointingHandCursor)
+        hlay = QHBoxLayout(self.header)
+        hlay.setContentsMargins(18, 14, 18, 14)
+        hlay.setSpacing(8)
+        self.title_label = QLabel(title.upper())
+        self.title_label.setObjectName("cardTitle")
+        set_tracking(self.title_label, 1.5)
+        self.chevron = QLabel("▼")
+        self.chevron.setObjectName("chevron")
+        hlay.addWidget(self.title_label)
+        hlay.addStretch(1)
+        hlay.addWidget(self.chevron)
+        self._layout.addWidget(self.header)
+        
+        # Content
+        self.content = QWidget()
+        self.content_layout = QVBoxLayout(self.content)
+        self.content_layout.setContentsMargins(18, 0, 18, 16)
+        self.content_layout.setSpacing(10)
+        self._layout.addWidget(self.content)
+        
+        self.header.mousePressEvent = self._on_header_click
+        self._update_chevron()
+        
+    def _on_header_click(self, event):
+        self._expanded = not self._expanded
+        self.content.setVisible(self._expanded)
+        self._update_chevron()
+        
+    def _update_chevron(self):
+        self.chevron.setText("▼" if self._expanded else "▶")
+        
+    def body(self) -> QVBoxLayout:
+        return self.content_layout
+    
+    def add_header_widget(self, w: QWidget):
+        """Add a widget to the header row (before chevron)."""
+        hlay = self.header.layout()
+        hlay.insertWidget(hlay.count() - 1, w)
+
+
 class StatBlock(QFrame):
     """Big value + unit + caption."""
 

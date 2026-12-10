@@ -147,6 +147,20 @@ QPushButton#navBtn:checked {{
     border: 1px solid {BORDER_STRONG};
     border-radius: {RADIUS_CARD}px;
 }}
+
+#expandableHeader {{
+    background: transparent;
+    border-bottom: 1px solid {BORDER};
+    border-radius: {RADIUS_CARD}px;
+}}
+#expandableHeader:hover {{
+    background: {PANEL_HOVER};
+}}
+#chevron {{
+    color: {TEXT_DIM};
+    font-size: 12px;
+    font-weight: 700;
+}}
 #cardTitle {{
     font-size: 11.5px;
     font-weight: 700;

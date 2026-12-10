@@ -169,3 +169,26 @@ def test_bad_entry_does_not_wipe_custom_scenarios(monkeypatch, tmp_path):
     assert "good" in mgr.scenarios
     assert "bad" not in mgr.scenarios
     assert mgr._load_errors
+
+
+def test_manual_override_is_respected_below_safety_line():
+    gov, ec = governor_at(50)          # cool: governor alone would pick "silent"
+    gov.apply_once()                   # baseline adopted
+    ec.fan_mode = FanMode.ADVANCED     # user hits Fn+Up: max fan by hand
+    ec.cooler_boost = True
+    s = gov.apply_once()
+    assert s["manual_override"] is True
+    assert s["changed"] is False
+    assert ec.cooler_boost is True     # not fought
+    assert ec.fan_mode == FanMode.ADVANCED
+
+
+def test_safety_line_still_forces_boost_despite_manual_override():
+    gov, ec = governor_at(50)
+    gov.apply_once()
+    ec.fan_mode = FanMode.SILENT       # manual override…
+    ec.cooler_boost = False
+    ec._temp = 90                      # …but dangerously hot
+    s = gov.apply_once()
+    assert s["target"] == "boost"      # safety wins at >= cooler_boost_on
+    assert ec.cooler_boost is True

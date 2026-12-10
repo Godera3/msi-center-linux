@@ -7,7 +7,9 @@ from msi_center_linux.keyboard import KeyboardBacklight
 
 from .widgets import Card, Page, KeyboardGlyph, make_pill, make_chip
 
-LEVELS = [("Off", 0), ("Low", 1), ("Medium", 2), ("High", 3)]
+# The EC LED max_brightness is 3 on this model: 0=off, 1≈33%, 2≈66%, 3=100%.
+# The hardware key cycles 0→3→2→1→0 (on at full, then down, then off).
+LEVELS = [("Off", 0), ("33%", 1), ("66%", 2), ("100%", 3)]
 
 
 class KeyboardPage(Page):
@@ -63,8 +65,9 @@ class KeyboardPage(Page):
         self.status = QLabel("")
         self.status.setObjectName("subLabel")
         card.body().addWidget(self.status)
-        note = QLabel("Per-key RGB is not exposed by this machine's EC — only these levels. "
-                      "Changes go through the whitelisted helper (no password once installed).")
+        note = QLabel("Single-zone backlight only — this EC exposes no per-key RGB. "
+                      "Changes go through the whitelisted pkexec helper (msi-center-ec-write), "
+                      "so no password is prompted once installed.")
         note.setObjectName("subLabel")
         note.setWordWrap(True)
         card.body().addWidget(note)

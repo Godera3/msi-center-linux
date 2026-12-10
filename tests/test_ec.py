@@ -93,6 +93,23 @@ def test_pkexec_prefers_helper():
         assert args[1].endswith("msi-center-ec-write")
 
 
+def test_find_helper_prefers_trusted_path_over_path_shadow():
+    # ~/.local/bin/msi-center-ec-write shadows /usr/local/bin in PATH but is
+    # NOT on the polkit whitelist — using it would force a password prompt.
+    with mock.patch.object(ec_module.shutil, "which",
+                           return_value="/home/user/.local/bin/msi-center-ec-write"), \
+         mock.patch.object(ec_module.os.path, "isfile", return_value=True), \
+         mock.patch.object(ec_module.os, "access", return_value=True):
+        assert ec_module._find_helper() == "/usr/local/bin/msi-center-ec-write"
+
+
+def test_find_helper_falls_back_to_which_when_no_trusted_path():
+    with mock.patch.object(ec_module.os.path, "isfile", return_value=False), \
+         mock.patch.object(ec_module.shutil, "which",
+                           return_value="/some/bin/msi-center-ec-write"):
+        assert ec_module._find_helper() == "/some/bin/msi-center-ec-write"
+
+
 def test_pkexec_falls_back_to_tee():
     with mock.patch.object(ec_module.shutil, "which", return_value=None), \
          mock.patch.object(ec_module.subprocess, "run") as run:

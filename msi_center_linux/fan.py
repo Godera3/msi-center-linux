@@ -57,6 +57,11 @@ class ThermalGovernor:
         self.quiet_when_cool = quiet_when_cool
         self.interval = interval
         self._stop = threading.Event()
+        # (fan_mode, cooler_boost) as of our last write. None = adopt the
+        # current EC state as baseline on the first run. If the live state
+        # ever differs from this, someone else (Fn+arrow hotkey, CLI, GUI)
+        # changed it by hand — we stand by instead of fighting them.
+        self._last_applied: Optional[tuple] = None
 
     def _peak_temp(self) -> int:
         """Hottest of CPU and GPU — the GPU often leads on this hardware."""
@@ -92,6 +97,25 @@ class ThermalGovernor:
         t = self._peak_temp()
         target = self._target_state(t)
 
+        # Manual-override detection: if the live EC state differs from what
+        # this governor last wrote, a human set it (Fn+Up hotkey, CLI, GUI).
+        # Stand by below the cooler-boost safety line instead of fighting.
+        current = (self.ec.fan_mode, bool(self.ec.cooler_boost))
+        if self._last_applied is None:
+            self._last_applied = current
+        manual_override = current != self._last_applied
+        if manual_override and t < self.policy["cooler_boost_on"]:
+            return {
+                "cpu_temp": self.ec.cpu_temp,
+                "gpu_temp": getattr(self.ec, "gpu_temp", None),
+                "temp": t,
+                "target": "manual",
+                "changed": False,
+                "manual_override": True,
+                "fan_mode": current[0].value,
+                "cooler_boost": current[1],
+            }
+
         applied = False
         if target == "boost":
             if not self.ec.cooler_boost:
@@ -122,12 +146,14 @@ class ThermalGovernor:
                 self.ec.fan_mode = FanMode.SILENT
                 applied = True
 
+        self._last_applied = (self.ec.fan_mode, bool(self.ec.cooler_boost))
         return {
             "cpu_temp": self.ec.cpu_temp,
             "gpu_temp": getattr(self.ec, "gpu_temp", None),
             "temp": t,
             "target": target,
             "changed": applied,
+            "manual_override": False,
             "fan_mode": self.ec.fan_mode.value,
             "cooler_boost": self.ec.cooler_boost,
         }

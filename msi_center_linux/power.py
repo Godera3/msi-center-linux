@@ -113,18 +113,9 @@ class PowerController:
         """
         if not (0 <= start < stop <= 100):
             return False, f"invalid thresholds start={start} stop={stop} (need 0 <= start < stop <= 100)"
-        tlp_err: Optional[str] = None
-        try:
-            subprocess.run(
-                ["pkexec", "tlp", "setcharge", str(start), str(stop), self.battery.name],
-                check=True, capture_output=True,
-            )
-            return True, f"TLP set {start}-{stop}% on {self.battery.name}"
-        except FileNotFoundError:
-            pass
-        except subprocess.CalledProcessError as e:
-            # TLP present but refused (e.g. no MSI support) — fall through
-            tlp_err = e.stderr.decode(errors='replace').strip() if e.stderr else str(e)
+        # No pkexec+tlp here on purpose: tlp is not on the polkit whitelist,
+        # so that call would pop a password prompt. Kernel charge_control_*
+        # goes through the whitelisted helper and stays passwordless.
         start_p = self.battery / "charge_control_start_threshold"
         stop_p = self.battery / "charge_control_end_threshold"
         if start_p.exists() and stop_p.exists():
@@ -143,7 +134,7 @@ class PowerController:
                 return True, f"kernel thresholds set to {start}-{stop}% on {self.battery.name}"
             except (RuntimeError, ValueError) as e:
                 return False, str(e)
-        return False, tlp_err or "platform exposes no arbitrary charge threshold (use super_battery for 80%)"
+        return False, "platform exposes no arbitrary charge threshold (use super_battery for 80%)"
 
     def get_charge_thresholds(self) -> Optional[Tuple[int, int]]:
         try:

@@ -18,6 +18,7 @@ Attribute semantics verified against the msi-ec 0.13 source
 import os
 import shutil
 import subprocess
+import threading
 from pathlib import Path
 from typing import List, Optional
 from dataclasses import dataclass
@@ -26,6 +27,26 @@ from enum import Enum
 from ._ec_write import classify
 
 MSI_EC_BASE = Path("/sys/devices/platform/msi-ec")
+
+# One pkexec at a time per process: concurrent requests make the polkit
+# agent dismiss all but one dialog ("Request dismissed"), which surfaced as
+# random password prompts / stuck writes when the GUI fired several writes.
+_PKEXEC_LOCK = threading.Lock()
+
+# The polkit rule only trusts the system helper paths. ~/.local/bin shadows
+# them in PATH, and handing pkexec a user-writable path makes polkit ask for
+# a password — so resolve the trusted paths explicitly, never `which` first.
+TRUSTED_HELPERS = (
+    "/usr/local/bin/msi-center-ec-write",
+    "/usr/bin/msi-center-ec-write",
+)
+
+
+def _find_helper() -> Optional[str]:
+    for p in TRUSTED_HELPERS:
+        if os.path.isfile(p) and os.access(p, os.X_OK):
+            return p
+    return shutil.which("msi-center-ec-write")
 
 
 class ShiftMode(Enum):
@@ -67,15 +88,17 @@ def pkexec_write(path: Path, value: str, timeout: float = 60.0) -> None:
             raise RuntimeError(f"Failed to write {path}: {e}") from e
         return
 
-    helper = shutil.which("msi-center-ec-write")
+    helper = _find_helper()
     try:
-        if helper and classify(str(path), value) is not None:
-            cmd = ["pkexec", helper, str(path), value]
-            result = subprocess.run(cmd, capture_output=True, timeout=timeout)
-        else:
-            cmd = ["pkexec", "tee", str(path)]
-            result = subprocess.run(cmd, input=value.encode(), capture_output=True,
-                                    timeout=timeout)
+        with _PKEXEC_LOCK:
+            if helper and classify(str(path), value) is not None:
+                cmd = ["pkexec", helper, str(path), value]
+                result = subprocess.run(cmd, capture_output=True, timeout=timeout,
+                                        stdin=subprocess.DEVNULL)
+            else:
+                cmd = ["pkexec", "tee", str(path)]
+                result = subprocess.run(cmd, input=value.encode(), capture_output=True,
+                                        timeout=timeout, stdin=subprocess.DEVNULL)
     except FileNotFoundError:
         raise RuntimeError("pkexec is not installed — cannot elevate sysfs writes")
     except subprocess.TimeoutExpired:
