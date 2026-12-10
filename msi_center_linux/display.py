@@ -52,6 +52,10 @@ def parse_xrandr(out: str) -> List[Dict]:
             current = {
                 "name": name,
                 "connected": connected,
+                # An output that is connected but has no geometry (no current
+                # mode) is switched OFF, e.g. eDP-1-1 while on external only.
+                "enabled": connected and any(
+                    re.fullmatch(r"\d+x\d+[+-]\d+[+-]\d+", p) for p in parts[2:]),
                 "primary": "primary" in parts[2:4],
                 "geometry": next((p for p in parts[2:] if re.fullmatch(r"\d+x\d+[+-]\d+[+-]\d+", p)), None),
                 "modes": [],
@@ -134,6 +138,70 @@ class DisplayController:
     def connected_outputs(self) -> List[Dict]:
         return [o for o in self.outputs() if o["connected"]]
 
+    def active_outputs(self) -> List[Dict]:
+        """Connected AND currently enabled (has a geometry)."""
+        return [o for o in self.outputs() if o["connected"] and o.get("enabled")]
+
+    @staticmethod
+    def _is_internal(name: str) -> bool:
+        return name.startswith("eDP")
+
+    def arrangement(self) -> str:
+        """Classify the current multi-monitor topology.
+
+        Mirrors what Fn+F11 cycles through on this machine:
+        external-only -> internal-only -> extended -> mirror -> external-only.
+        """
+        outs = self.connected_outputs()
+        ext = next((o for o in outs if not self._is_internal(o["name"])), None)
+        internal = next((o for o in outs if self._is_internal(o["name"])), None)
+        ext_on = bool(ext and ext.get("enabled"))
+        int_on = bool(internal and internal.get("enabled"))
+        if ext_on and not int_on:
+            return "external-only"
+        if int_on and not ext_on:
+            return "internal-only"
+        if ext_on and int_on:
+            # same origin => both show the same picture (mirror)
+            if ext.get("geometry") and ext["geometry"] == internal.get("geometry"):
+                return "mirror"
+            return "extended"
+        return "none"
+
+    def set_arrangement(self, mode: str) -> str:
+        """Apply one of the Fn+F11 topologies via a single xrandr call."""
+        outs = self.connected_outputs()
+        ext = next((o for o in outs if not self._is_internal(o["name"])), None)
+        internal = next((o for o in outs if self._is_internal(o["name"])), None)
+        if mode in ("external-only", "mirror", "extended") and not ext:
+            raise RuntimeError("no external output connected")
+        if mode in ("internal-only", "mirror", "extended") and not internal:
+            raise RuntimeError("no internal (eDP) output connected")
+        if mode == "external-only":
+            args = ["--output", ext["name"], "--auto", "--primary",
+                    "--output", internal["name"], "--off"]
+        elif mode == "internal-only":
+            args = ["--output", internal["name"], "--auto", "--primary",
+                    "--output", ext["name"], "--off"]
+        elif mode == "extended":
+            args = ["--output", ext["name"], "--auto", "--primary",
+                    "--output", internal["name"], "--auto", "--right-of", ext["name"]]
+        elif mode == "mirror":
+            ext_mode = next((m for m in ext["modes"] if m["current"]),
+                            ext["modes"][0] if ext["modes"] else None)
+            if not ext_mode:
+                raise RuntimeError("external output has no modes")
+            args = ["--output", ext["name"], "--auto", "--primary",
+                    "--output", internal["name"], "--mode", ext_mode["mode"],
+                    "--same-as", ext["name"]]
+        else:
+            raise ValueError(f"unknown arrangement {mode!r} "
+                             "(external-only|internal-only|extended|mirror)")
+        r = self._run_xrandr(*args)
+        if r.returncode != 0:
+            raise RuntimeError(f"xrandr failed: {(r.stderr or r.stdout).strip()}")
+        return self.arrangement()
+
     def set_mode(self, output: str, mode: str, rate: Optional[float] = None) -> None:
         """Apply mode (WxH) and optionally refresh rate on an output."""
         args = ["--output", output, "--mode", mode]
@@ -150,5 +218,6 @@ class DisplayController:
             "max_brightness": self.max_brightness if self.backlight else None,
             "brightness_percent": self.brightness_percent if self.backlight else None,
             "xrandr_available": self.xrandr is not None,
+            "arrangement": self.arrangement() if self.xrandr else None,
             "outputs": self.outputs(),
         }
