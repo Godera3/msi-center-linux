@@ -1106,10 +1106,13 @@ class Page(QWidget):
         pass
 
     def shutdown(self):
-        """Stop background workers before the window is destroyed."""
+        """Stop background workers before the window is destroyed.
+
+        Waits long enough for a slow call (a ddcutil scan can take ~4 s) and
+        never calls terminate(): killing a QThread mid-subprocess crashes the
+        process at exit. If a worker somehow outlives the wait, it is left to
+        die with the process instead of being terminated."""
         for w in self._workers:
             if w.isRunning():
-                w.wait(3000)
-                if w.isRunning():
-                    w.terminate()
+                w.wait(8000)
         self._workers.clear()

@@ -146,13 +146,14 @@ class DisplayController:
     def _is_internal(name: str) -> bool:
         return name.startswith("eDP")
 
-    def arrangement(self) -> str:
+    def arrangement(self, outputs: Optional[List[Dict]] = None) -> str:
         """Classify the current multi-monitor topology.
 
         Mirrors what Fn+F11 cycles through on this machine:
         external-only -> internal-only -> extended -> mirror -> external-only.
+        Pass a pre-fetched outputs() list to avoid a second xrandr query.
         """
-        outs = self.connected_outputs()
+        outs = outputs if outputs is not None else self.connected_outputs()
         ext = next((o for o in outs if not self._is_internal(o["name"])), None)
         internal = next((o for o in outs if self._is_internal(o["name"])), None)
         ext_on = bool(ext and ext.get("enabled"))
