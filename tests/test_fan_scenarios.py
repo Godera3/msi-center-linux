@@ -19,7 +19,9 @@ class FakeEC:
         self._temp = temp
         self.fan_mode = FanMode.AUTO
         self.cooler_boost = False
-        self.shift_mode = ShiftMode.COMFORT
+        # ECO so the quiet-band tests are unaffected by the shift-mode floor
+        # (comfort floors to "auto", turbo floors to "boost" — see fan.py)
+        self.shift_mode = ShiftMode.ECO
         self.super_battery = False
 
     @property
@@ -181,6 +183,32 @@ def test_manual_override_is_respected_below_safety_line():
     assert s["changed"] is False
     assert ec.cooler_boost is True     # not fought
     assert ec.fan_mode == FanMode.ADVANCED
+
+
+def test_turbo_shift_floors_boost_even_when_cool():
+    gov, ec = governor_at(40)          # bands alone would pick "silent"
+    ec.shift_mode = ShiftMode.TURBO
+    s = gov.apply_once()
+    assert s["target"] == "boost"
+    assert ec.fan_mode == FanMode.ADVANCED
+    assert ec.cooler_boost is True
+
+
+def test_comfort_shift_never_drops_below_auto():
+    gov, ec = governor_at(40)
+    ec.shift_mode = ShiftMode.COMFORT
+    s = gov.apply_once()
+    assert s["target"] == "auto"
+    assert ec.fan_mode == FanMode.AUTO
+    assert ec.cooler_boost is False
+
+
+def test_eco_shift_still_allows_silent_when_cool():
+    gov, ec = governor_at(40)
+    ec.shift_mode = ShiftMode.ECO
+    s = gov.apply_once()
+    assert s["target"] == "silent"
+    assert ec.fan_mode == FanMode.SILENT
 
 
 def test_safety_line_still_forces_boost_despite_manual_override():

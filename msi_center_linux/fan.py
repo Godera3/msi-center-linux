@@ -13,7 +13,7 @@ thresholds with hysteresis.
 import time
 import threading
 from typing import Optional, Callable, Dict, Any
-from .ec import MSIECController, FanMode
+from .ec import MSIECController, FanMode, ShiftMode
 
 # (enter_temp, exit_temp) per state, checked from hottest to coolest.
 DEFAULT_POLICY = {
@@ -22,6 +22,17 @@ DEFAULT_POLICY = {
     "advanced_on": 75,       # °C — switch to advanced fan mode at/above
     "advanced_off": 68,      # °C — back to auto below this
     "silent_max": 55,        # °C — drop to silent below this when enabled
+}
+
+# Cooling floor per EC shift mode, matching MSI's own semantics:
+# eco = quietest, comfort = balanced, turbo = max cooling. Without this,
+# the temperature bands alone would drop the fans to silent/auto mid-game
+# whenever the load (and temp) dips for a minute — e.g. in a CS2 menu.
+STATE_ORDER = ["silent", "auto", "advanced", "boost"]
+FLOOR_BY_SHIFT = {
+    ShiftMode.ECO: "silent",
+    ShiftMode.COMFORT: "auto",
+    ShiftMode.TURBO: "boost",
 }
 
 
@@ -77,20 +88,34 @@ class ThermalGovernor:
         # Cooler boost: enter at cooler_boost_on, leave at cooler_boost_off
         if currently_boost:
             if temp >= p["cooler_boost_off"]:
-                return "boost"
+                target = "boost"
+            else:
+                target = None
         elif temp >= p["cooler_boost_on"]:
-            return "boost"
+            target = "boost"
+        else:
+            target = None
 
-        # Advanced fan mode: enter at advanced_on, leave at advanced_off
-        if current_mode == FanMode.ADVANCED:
-            if temp >= p["advanced_off"]:
-                return "advanced"
-        elif temp >= p["advanced_on"]:
-            return "advanced"
+        if target is None:
+            # Advanced fan mode: enter at advanced_on, leave at advanced_off
+            if current_mode == FanMode.ADVANCED:
+                if temp >= p["advanced_off"]:
+                    target = "advanced"
+            elif temp >= p["advanced_on"]:
+                target = "advanced"
 
-        if temp >= p["silent_max"] or not self.quiet_when_cool:
-            return "auto"
-        return "silent"
+        if target is None:
+            if temp >= p["silent_max"] or not self.quiet_when_cool:
+                target = "auto"
+            else:
+                target = "silent"
+
+        # Shift-mode floor: turbo never drops below boost, comfort never
+        # below auto. Otherwise a temp dip mid-game would silence the fans.
+        floor = FLOOR_BY_SHIFT.get(self.ec.shift_mode, "silent")
+        if STATE_ORDER.index(target) < STATE_ORDER.index(floor):
+            return floor
+        return target
 
     def apply_once(self) -> Dict[str, Any]:
         """Evaluate once and apply. Returns a status dict."""
