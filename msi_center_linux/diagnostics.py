@@ -73,10 +73,13 @@ def collect() -> Dict[str, Any]:
         "used_percent": round(100.0 * du.used / du.total, 1),
     }
 
-    # SMART health (best effort; needs smartmontools and usually root)
+    # SMART health. smartctl needs root; the polkit rule allows read-only
+    # invocations (-H) passwordless, so try pkexec first and fall back.
     if shutil.which("smartctl"):
         for dev in _nvme_devices():
-            r = _run(["smartctl", "-H", dev])
+            r = _run(["pkexec", "/usr/sbin/smartctl", "-H", dev])
+            if not r["ok"]:
+                r = _run(["smartctl", "-H", dev])
             health = next((l for l in r["out"].splitlines()
                            if "result" in l.lower() or "PASSED" in l.upper()),
                           r["out"].splitlines()[-1] if r["out"] else r["err"])

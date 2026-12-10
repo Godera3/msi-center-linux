@@ -6,7 +6,11 @@ polkit.addRule(function(action, subject) {
     if (action.id !== "org.freedesktop.policykit.exec") {
         return;
     }
-    var program = action.lookup("program") || "";
+    // pkexec (polkit 124) reports the program as both "program" and the
+    // prefixed "org.freedesktop.policykit.exec.path"; argv keys are prefixed
+    // only ("org.freedesktop.policykit.exec.argv1"). Check both spellings.
+    var program = action.lookup("program")
+        || action.lookup("org.freedesktop.policykit.exec.path") || "";
     if (!subject.local || !subject.active) {
         return;
     }
@@ -15,5 +19,15 @@ polkit.addRule(function(action, subject) {
     if (program === "/usr/local/bin/msi-center-ec-write" ||
         program === "/usr/bin/msi-center-ec-write") {
         return polkit.Result.YES;
+    }
+    // Read-only smartctl health queries for the diagnostics page.
+    // Only exact binary path + a read-only first flag; anything else
+    // (e.g. --erase, device writes) still asks for a password.
+    if (program === "/usr/sbin/smartctl") {
+        var a1 = action.lookup("org.freedesktop.policykit.exec.argv1")
+            || action.lookup("argv1") || "";
+        if (a1 === "-H" || a1 === "--health" || a1 === "-a" || a1 === "--scan") {
+            return polkit.Result.YES;
+        }
     }
 });

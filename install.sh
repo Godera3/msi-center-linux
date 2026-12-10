@@ -18,6 +18,9 @@ REAL_USER="${SUDO_USER:-$USER}"
 
 echo "== Removing any user-site install (it shadows /usr/local/bin) =="
 sudo -u "$REAL_USER" pip uninstall -y msi-center-linux 2>/dev/null || true
+# The user-site helper would shadow /usr/local/bin in PATH; the polkit rule
+# only trusts the system path, so pkexec would prompt for a password.
+rm -f "/home/$REAL_USER/.local/bin/msi-center-ec-write" "/home/$REAL_USER/.local/bin/msi-center-gui" "/home/$REAL_USER/.local/bin/msi-center-linux" 2>/dev/null || true
 
 echo "== Installing package (system-wide) =="
 pip3 install --break-system-packages .
@@ -37,6 +40,7 @@ echo "== Installing + enabling the thermal governor service =="
 install -m 0644 data/msi-center-fan.service /etc/systemd/system/msi-center-fan.service
 systemctl daemon-reload
 systemctl enable --now msi-center-fan.service
+systemctl restart msi-center-fan.service   # pick up new governor code on re-install
 
 echo
 echo "== Done =="

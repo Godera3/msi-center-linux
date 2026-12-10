@@ -95,8 +95,8 @@ class MainWindow(QMainWindow):
         self.status.setSizeGripEnabled(False)
         self.setStatusBar(self.status)
         self.ec_dot = StatusDot("EC: probing…", "idle")
-        self.status.addWidget(self.ec_dot, 1)
-        self.status.showMessage("ready")
+        self.status.addPermanentWidget(self.ec_dot)  # right side, permanent
+        self.status.showMessage("ready", 2000)  # temporary message on left
 
         self._probe_ec()
 
