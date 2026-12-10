@@ -1,6 +1,8 @@
-"""Performance page: scenario tiles, fan control, governor band, EC toggles."""
+"""Performance page: scenario tiles, fan control, governor band, EC toggles,
+manual-override indicator."""
 
 import threading
+import time
 
 from PyQt6.QtCore import pyqtSignal
 from PyQt6.QtWidgets import QVBoxLayout, QHBoxLayout, QGridLayout, QLabel
@@ -9,6 +11,7 @@ from msi_center_linux.ec import FanMode
 from msi_center_linux.scenarios import create_default_manager
 from msi_center_linux.fan import ThermalGovernor
 
+from .theme import WARN
 from .widgets import (
     Card, Page, ScenarioTile, SegmentedControl, Switch, GovernorBand, make_chip,
 )
@@ -20,9 +23,12 @@ SCENARIO_GLYPHS = {
     "silent": "☾",
     "super_battery": "▮",
 }
-
-# Zones drawn on the band: the governor's temperature steps.
 GOVERNOR_THRESHOLDS = (55, 68, 75, 78, 85)
+STATUS_POLL_S = 4.0   # get_status() also reads the power profile: keep it off every tick
+
+OVERRIDE_CSS = (f"background: rgba(245,185,66,0.12); border: 1px solid {WARN}; "
+                f"border-radius: 11px; padding: 3px 11px; color: {WARN}; "
+                f"font-weight: 700; font-size: 12px;")
 
 
 class PerformancePage(Page):
@@ -37,17 +43,22 @@ class PerformancePage(Page):
         self.ec = self.mgr.ec
         self._governor = None
         self._governor_thread = None
+        self._status_checked = 0.0
+        self._matches = True
 
         root = QVBoxLayout(self)
         root.setContentsMargins(28, 24, 28, 24)
         root.setSpacing(14)
         root.addLayout(self.header("Performance", "Scenarios, fan control, and EC toggles"))
 
-        # ── row 1: scenarios (left) | fan + EC (right) ──
         row1 = QHBoxLayout()
         row1.setSpacing(14)
 
         sc_card = Card("User scenario")
+        self.override_chip = make_chip("manual override (Fn key / CLI) — live state differs from active scenario")
+        self.override_chip.setStyleSheet(OVERRIDE_CSS)
+        self.override_chip.hide()
+        sc_card.add_header_widget(self.override_chip)
         grid = QGridLayout()
         grid.setSpacing(12)
         self.scenario_tiles = {}
@@ -66,6 +77,7 @@ class PerformancePage(Page):
         self.scenario_status.setWordWrap(True)
         sc_card.body().addWidget(self.scenario_status)
         row1.addWidget(sc_card, 5)
+
         right = QVBoxLayout()
         right.setSpacing(14)
 
@@ -99,7 +111,6 @@ class PerformancePage(Page):
         row1.addLayout(right, 4)
         root.addLayout(row1)
 
-        # ── row 2: governor band (full width so every threshold label fits) ──
         gov_card = Card("Thermal governor")
         self.governor_status = QLabel("off")
         self.governor_status.setObjectName("subLabel")
@@ -116,12 +127,14 @@ class PerformancePage(Page):
 
         root.addStretch(1)
         self.refresh()
-    # ── actions: every EC write runs in a worker so pkexec never freezes the UI ──
+
+    # ── actions ──
     def apply_scenario(self, key):
         self.async_write(lambda: self.mgr.apply_scenario(key), self.scenario_status,
                          on_done=lambda r: self._scenario_done(key, r))
 
     def _scenario_done(self, key, r):
+        self._status_checked = 0.0     # re-evaluate the override chip right away
         if r["ok"]:
             self.scenario_status.setText(f"Applied {key.replace('_', ' ')}.")
         else:
@@ -129,9 +142,11 @@ class PerformancePage(Page):
             self.scenario_status.setText(f"Partial failure: {failed}")
 
     def set_fan_mode(self, mode):
+        self._status_checked = 0.0
         self.async_write(lambda: setattr(self.ec, "fan_mode", mode), self.scenario_status)
 
     def toggle_boost(self, checked):
+        self._status_checked = 0.0
         self.async_write(lambda: setattr(self.ec, "cooler_boost", checked), self.scenario_status)
 
     def toggle_webcam(self, checked):
@@ -153,7 +168,8 @@ class PerformancePage(Page):
                 self._governor.stop()
                 self._governor = None
             self.governor_status.setText("off")
-    # runs on the governor thread: only emit signals here, never touch widgets
+
+    # governor thread: emit signals only, never touch widgets
     def _on_governor(self, status):
         if "error" in status:
             self.governor_update.emit(f"error: {status['error']}")
@@ -176,6 +192,20 @@ class PerformancePage(Page):
         except RuntimeError:
             pass
 
+    def _update_override(self):
+        """Throttled: get_status() also reads the power profile (a subprocess)."""
+        now = time.monotonic()
+        if now - self._status_checked < STATUS_POLL_S:
+            return
+        self._status_checked = now
+        try:
+            st = self.mgr.get_status()
+            # only meaningful when a scenario is active
+            self._matches = bool(st.get("matches", True)) or not st.get("active")
+        except Exception:
+            self._matches = True
+        self.override_chip.setVisible(not self._matches)
+
     def refresh(self):
         try:
             self.fan_seg.set_value(self.ec.fan_mode)
@@ -188,11 +218,11 @@ class PerformancePage(Page):
             for key, tile in self.scenario_tiles.items():
                 tile.set_active(key == active)
             self.band.set_temp(self.ec.cpu_temp)
+            self._update_override()
         except Exception as e:
             self.scenario_status.setText(f"EC read error: {e}")
 
     def shutdown(self):
-        """Stop the governor thread too, then the usual page workers."""
         if self._governor:
             self._governor.stop()
             self._governor = None

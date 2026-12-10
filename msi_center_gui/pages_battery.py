@@ -1,4 +1,6 @@
-"""Battery page: charge ring, health, charge limit, power profile."""
+"""Battery page: charge ring, health, charge limit, power profile (with plain-English help)."""
+
+import time
 
 from PyQt6.QtWidgets import QVBoxLayout, QHBoxLayout, QGridLayout, QLabel, QSpinBox
 
@@ -14,6 +16,13 @@ PROFILES = [
     ("balanced", "Balanced"),
     ("power-saver", "Power saver"),
 ]
+PROFILE_HELP = [
+    ("Power saver", "longest battery, slower."),
+    ("Balanced", "normal everyday use."),
+    ("Performance", "full speed, more heat and battery drain."),
+]
+
+PROFILE_POLL_S = 6.0   # powerprofilesctl is a subprocess: don't run it every 2 s tick
 
 
 def _fmt_minutes(m):
@@ -26,17 +35,26 @@ def _fmt_minutes(m):
     return f"{h}h {mm:02d}m" if h else f"{mm}m"
 
 
+def _help(text: str) -> QLabel:
+    lbl = QLabel(text)
+    lbl.setObjectName("subLabel")
+    lbl.setWordWrap(True)
+    return lbl
+
+
 class BatteryPage(Page):
     def __init__(self, parent=None):
         super().__init__(parent)
         self.power = PowerController()
+        self._profile_checked = 0.0
+        self._profile_cache = None
 
         root = QVBoxLayout(self)
         root.setContentsMargins(28, 24, 28, 24)
         root.setSpacing(14)
         root.addLayout(self.header("Battery", "Charge limit, health and power profile"))
 
-        # ── row 1: ring (left) | health + details (right) ──
+        # ── row 1: ring | status ──
         row1 = QHBoxLayout()
         row1.setSpacing(14)
 
@@ -69,12 +87,11 @@ class BatteryPage(Page):
         chips.setColumnStretch(2, 1)
         info_card.body().addLayout(chips)
 
-        self.detail_label = QLabel("")
-        self.detail_label.setObjectName("subLabel")
-        self.detail_label.setWordWrap(True)
+        self.detail_label = _help("")
         info_card.body().addWidget(self.detail_label)
         row1.addWidget(info_card, 6)
         root.addLayout(row1, 3)
+
         # ── row 2: charge limit | power profile ──
         row2 = QHBoxLayout()
         row2.setSpacing(14)
@@ -83,6 +100,9 @@ class BatteryPage(Page):
         self.super_sw = Switch("Super Battery — 80% limit")
         self.super_sw.clicked.connect(self.toggle_super_battery)
         limit_card.body().addWidget(self.super_sw)
+        limit_card.body().addWidget(_help(
+            "Stops charging at 80% to protect the battery over months. Best when the "
+            "laptop stays plugged in. Turn off for trips where you need 100%."))
 
         thr_row = hrow()
         thr_row.addWidget(QLabel("Custom thresholds: start"))
@@ -97,15 +117,18 @@ class BatteryPage(Page):
         self.stop_spin.setValue(80)
         self.stop_spin.setSuffix(" %")
         thr_row.addWidget(self.stop_spin)
-        apply_btn = make_button("Apply")
-        apply_btn.clicked.connect(self.apply_thresholds)
-        thr_row.addWidget(apply_btn)
+        self.apply_btn = make_button("Apply")
+        self.apply_btn.clicked.connect(self.apply_thresholds)
+        thr_row.addWidget(self.apply_btn)
         thr_row.addStretch(1)
         limit_card.body().addLayout(thr_row)
 
-        self.limit_status = QLabel("")
-        self.limit_status.setObjectName("subLabel")
-        self.limit_status.setWordWrap(True)
+        self.thr_help = _help("")
+        limit_card.body().addWidget(self.thr_help)
+        self.start_spin.valueChanged.connect(self._thr_changed)
+        self.stop_spin.valueChanged.connect(self._thr_changed)
+
+        self.limit_status = _help("")
         limit_card.body().addWidget(self.limit_status)
         limit_card.body().addStretch(1)
         row2.addWidget(limit_card, 6)
@@ -117,15 +140,18 @@ class BatteryPage(Page):
         seg_row.addWidget(self.profile_seg)
         seg_row.addStretch(1)
         prof_card.body().addLayout(seg_row)
-        prof_hint = QLabel("System-wide CPU/GPU power policy.")
-        prof_hint.setObjectName("subLabel")
-        prof_card.body().addWidget(prof_hint)
+        for name, text in PROFILE_HELP:
+            prof_card.body().addWidget(_help(f"<b>{name}</b> — {text}"))
+        self.profile_status = _help("")
+        prof_card.body().addWidget(self.profile_status)
+        prof_card.body().addWidget(_help(
+            "Applying a scenario on the Performance page overrides a profile you chose here."))
         prof_card.body().addStretch(1)
-        row2.addWidget(prof_card, 4)
+        row2.addWidget(prof_card, 5)
 
         root.addLayout(row2, 2)
 
-        # seed the spinboxes once from the real thresholds (refresh() must not overwrite edits)
+        # seed the spinboxes once (refresh() must not overwrite edits)
         try:
             thr = self.power.get_charge_thresholds()
             if thr:
@@ -133,7 +159,19 @@ class BatteryPage(Page):
                 self.stop_spin.setValue(int(thr[1]))
         except Exception:
             pass
+        self._thr_changed()
         self.refresh()
+
+    # ── helpers ──
+    def _thr_changed(self, *_):
+        a, b = self.start_spin.value(), self.stop_spin.value()
+        if a >= b:
+            self.thr_help.setText("Start must be lower than stop.")
+            self.apply_btn.setEnabled(False)
+        else:
+            self.thr_help.setText(f"Charging starts below {a}% and stops at {b}%.")
+            self.apply_btn.setEnabled(True)
+
     # ── actions (async: pkexec writes must not block the GUI thread) ──
     def toggle_super_battery(self, checked):
         self.async_write(lambda: setattr(self.power, "charge_limit_enabled", checked),
@@ -148,11 +186,24 @@ class BatteryPage(Page):
 
     def set_profile(self, profile):
         def _write():
-            ok = self.power.set_power_profile(profile)
-            return (bool(ok), f"Power profile: {profile}" if ok
-                    else f"Could not set power profile {profile}")
-        self.async_write(_write, self.limit_status,
-                         on_done=lambda r: self.limit_status.setText(r[1]))
+            self.power.set_power_profile(profile)
+            got = self.power.get_power_profile()      # read back what the daemon says
+            if got == profile:
+                return (True, f"System accepted: {profile}")
+            return (False, f"Requested {profile} — system still reports {got}")
+
+        def _done(r):
+            self.profile_status.setText(r[1])
+            self._profile_checked = 0.0               # re-read on the next refresh
+
+        self.async_write(_write, self.profile_status, on_done=_done)
+
+    def _current_profile(self):
+        now = time.monotonic()
+        if self._profile_cache is None or now - self._profile_checked >= PROFILE_POLL_S:
+            self._profile_cache = self.power.get_power_profile()
+            self._profile_checked = now
+        return self._profile_cache
 
     def refresh(self):
         try:
@@ -170,16 +221,10 @@ class BatteryPage(Page):
 
             ttf = _fmt_minutes(self.power.time_to_full)
             tte = _fmt_minutes(self.power.time_to_empty)
-            if ttf:
-                self.chip_time.setText(f"Full in {ttf}")
-            elif tte:
-                self.chip_time.setText(f"Empty in {tte}")
-            else:
-                self.chip_time.setText("Time —")
+            self.chip_time.setText(f"Full in {ttf}" if ttf else f"Empty in {tte}" if tte else "Time —")
 
-            self.detail_label.setText(
-                f"{info.capacity_now_mah}/{info.capacity_full_mah} {unit} now")
+            self.detail_label.setText(f"{info.capacity_now_mah}/{info.capacity_full_mah} {unit} now")
             self.super_sw.setChecked(bool(self.power.charge_limit_enabled))
-            self.profile_seg.set_value(self.power.get_power_profile())
+            self.profile_seg.set_value(self._current_profile())
         except Exception as e:
             self.status_label.setText(f"Battery read error: {e}")
