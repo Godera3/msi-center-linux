@@ -309,6 +309,29 @@ def cmd_color(args) -> int:
         out = cc.ddcutil_get(display, feature)
         print(out or "ddcutil unavailable or query failed")
         return 0
+    if args.ddc_summary:
+        for d in cc.ddc_summary(force=True):
+            print(f"Display {d['id']}: {d['manufacturer']} {d['model']} "
+                  f"(serial {d['serial']}, bus {d['i2c_bus']}, "
+                  f"connector {d['drm_connector']}, VCP {d['vcp_version']})")
+            b = d.get("brightness") or {}
+            c = d.get("contrast") or {}
+            if b:
+                print(f"  brightness (0x10): {b.get('cur')}/{b.get('max')}")
+            if c:
+                print(f"  contrast   (0x12): {c.get('cur')}/{c.get('max')}")
+        return 0
+    if args.ddc_brightness is not None:
+        try:
+            display = int(args.ddc_brightness[0])
+            pct = int(args.ddc_brightness[1])
+        except (ValueError, IndexError):
+            print("error: --ddc-brightness DISPLAY PCT (e.g. --ddc-brightness 1 60)",
+                  file=sys.stderr)
+            return 2
+        ok, detail = cc.ddc_set_brightness(display, pct)
+        print(detail)
+        return 0 if ok else 1
     print(cc.status())
     return 0
 
@@ -349,33 +372,53 @@ def cmd_display(args) -> int:
               + (f" @ {args.rate:g} Hz" if args.rate else ""))
         return 0
 
+    if args.arrangement is not None:
+        if args.arrangement == "":
+            print(f"Arrangement: {dc.arrangement()}")
+            return 0
+        try:
+            now = dc.set_arrangement(args.arrangement)
+        except (RuntimeError, ValueError) as e:
+            print(f"error: {e}", file=sys.stderr)
+            return 1
+        print(f"Arrangement set to {args.arrangement} (now: {now})")
+        return 0
+
     status = dc.status()
     if args.json:
         print(json.dumps(status, indent=2))
         return 0
     if args.list:
         for o in status["outputs"]:
-            state = "connected" if o["connected"] else "disconnected"
+            if not o["connected"]:
+                print(f"{o['name']}: disconnected")
+                continue
+            state = "connected, ACTIVE" if o.get("enabled") else "connected, OFF"
             prim = " (primary)" if o.get("primary") else ""
             print(f"{o['name']}: {state}{prim}")
-            if o["connected"]:
-                for m in o["modes"]:
-                    flags = ("*" if m["current"] else " ") + ("+" if m["preferred"] else " ")
-                    print(f"    {m['mode']:<12} {m['rate']:7.2f} Hz  {flags}")
+            for m in o["modes"]:
+                flags = ("*" if m["current"] else " ") + ("+" if m["preferred"] else " ")
+                print(f"    {m['mode']:<12} {m['rate']:7.2f} Hz  {flags}")
         return 0
     if status["backlight_device"]:
         print(f"Brightness: {status['brightness_percent']}% "
               f"({status['brightness']}/{status['max_brightness']} on {status['backlight_device']})")
     else:
         print("Brightness: no sysfs backlight device found")
+    if status.get("arrangement"):
+        print(f"Arrangement: {status['arrangement']} "
+              "(external-only | internal-only | extended | mirror)")
     outs = [o for o in status["outputs"] if o["connected"]]
     if outs:
         for o in outs:
             cur = next((m for m in o["modes"] if m["current"]), None)
-            print(f"Output {o['name']}: " + (f"{cur['mode']} @ {cur['rate']:g} Hz" if cur else "?"))
+            state = "active" if o.get("enabled") else "OFF"
+            print(f"Output {o['name']}: {state}"
+                  + (f" {cur['mode']} @ {cur['rate']:g} Hz" if cur else ""))
     else:
         print("Outputs: xrandr unavailable or no connected outputs (Wayland?)")
-    print("Use --list for all modes, --brightness PCT, --set-mode with --output/--mode/--rate")
+    print("Use --list for all modes, --brightness PCT, --set-mode with --output/--mode/--rate, "
+          "--arrangement MODE")
     return 0
 
 
@@ -451,6 +494,10 @@ def main() -> int:
                    help="Read VCP feature, e.g. --ddc-get 1 10")
     p.add_argument("--ddc-set", nargs=3, metavar=("DISPLAY", "VCP", "VALUE"),
                    help="Write VCP feature, e.g. --ddc-set 1 10 50")
+    p.add_argument("--ddc-summary", action="store_true",
+                   help="Detect DDC displays and read brightness/contrast (slow, ~1s)")
+    p.add_argument("--ddc-brightness", nargs=2, metavar=("DISPLAY", "PCT"),
+                   help="Set external display brightness 0-100 %% via VCP 0x10")
     p.set_defaults(func=cmd_color)
 
     p = sub.add_parser("display", help="Brightness and output mode/refresh rate")
@@ -461,6 +508,9 @@ def main() -> int:
     p.add_argument("--output", help="xrandr output name, e.g. HDMI-0")
     p.add_argument("--mode", help="mode, e.g. 1920x1080")
     p.add_argument("--rate", type=float, help="refresh rate in Hz, e.g. 200")
+    p.add_argument("--arrangement", nargs="?", const="", metavar="MODE",
+                   help="Show or set multi-monitor mode: external-only | internal-only | "
+                        "extended | mirror (same cycle as Fn+F11)")
     p.add_argument("--json", action="store_true")
     p.set_defaults(func=cmd_display)
 

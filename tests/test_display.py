@@ -56,3 +56,81 @@ def test_status_shape(tmp_path):
     assert st["brightness_percent"] == 25
     assert st["outputs"] == []
     assert st["xrandr_available"] is False
+
+
+XRANDR_EXTENDED = XRANDR_SAMPLE.replace(
+    "eDP-1-1 connected (normal",
+    "eDP-1-1 connected 1920x1080+1920+0 (normal")
+XRANDR_MIRROR = XRANDR_SAMPLE.replace(
+    "eDP-1-1 connected (normal",
+    "eDP-1-1 connected 1920x1080+0+0 (normal")
+XRANDR_INTERNAL_ONLY = XRANDR_SAMPLE.replace(
+    "HDMI-0 connected primary 1920x1080+0+0 (normal",
+    "HDMI-0 connected (normal").replace(
+    "eDP-1-1 connected (normal",
+    "eDP-1-1 connected primary 1920x1200+0+0 (normal")
+
+
+def _dc_with(monkeypatch, sample):
+    import subprocess
+    dc = DisplayController(backlight=None)
+    calls = []
+
+    def fake_run(*args):
+        calls.append(args)
+        if args and args[0] == "--query":
+            return subprocess.CompletedProcess(args, 0, stdout=sample, stderr="")
+        return subprocess.CompletedProcess(args, 0, stdout="", stderr="")
+
+    monkeypatch.setattr(dc, "_run_xrandr", fake_run)
+    return dc, calls
+
+
+def test_enabled_flag_marks_off_output():
+    outs = parse_xrandr(XRANDR_SAMPLE)
+    hdmi, edp = outs[0], outs[1]
+    assert hdmi["enabled"] is True
+    assert edp["connected"] is True
+    assert edp["enabled"] is False
+
+
+def test_arrangement_detection(monkeypatch):
+    for sample, expected in [
+        (XRANDR_SAMPLE, "external-only"),
+        (XRANDR_EXTENDED, "extended"),
+        (XRANDR_MIRROR, "mirror"),
+        (XRANDR_INTERNAL_ONLY, "internal-only"),
+    ]:
+        dc, _ = _dc_with(monkeypatch, sample)
+        assert dc.arrangement() == expected, sample[:60]
+
+
+def _apply_call(calls):
+    # set_arrangement ends with a --query (arrangement read-back); the apply
+    # call is the last non-query invocation
+    return next(c for c in reversed(calls) if c[0] == "--output")
+
+
+def test_set_arrangement_external_only(monkeypatch):
+    dc, calls = _dc_with(monkeypatch, XRANDR_EXTENDED)
+    dc.set_arrangement("external-only")
+    args = _apply_call(calls)
+    assert args[:6] == ("--output", "HDMI-0", "--auto", "--primary",
+                        "--output", "eDP-1-1")
+    assert args[-1] == "--off"
+
+
+def test_set_arrangement_mirror_uses_ext_mode(monkeypatch):
+    dc, calls = _dc_with(monkeypatch, XRANDR_EXTENDED)
+    dc.set_arrangement("mirror")
+    args = _apply_call(calls)
+    assert "--same-as" in args and "HDMI-0" in args
+    mode_idx = args.index("--mode")
+    assert args[mode_idx + 1] == "1920x1080"
+
+
+def test_set_arrangement_rejects_unknown(monkeypatch):
+    import pytest
+    dc, _ = _dc_with(monkeypatch, XRANDR_SAMPLE)
+    with pytest.raises(ValueError):
+        dc.set_arrangement("bogus")
