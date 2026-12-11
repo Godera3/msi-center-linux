@@ -201,6 +201,11 @@ class ScenarioManager:
                 self._save_scenarios()
             except Exception as e:
                 steps["persist"] = f"failed: {e}"
+            # Tell the root governor service (separate process) that a human
+            # just picked a scenario, so it stands by instead of stepping the
+            # fans down on the next in-game temperature dip.
+            from .fan import touch_manual_stamp
+            touch_manual_stamp()
 
         return {"ok": ok, "steps": steps, "error": None if ok else "one or more steps failed"}
 
