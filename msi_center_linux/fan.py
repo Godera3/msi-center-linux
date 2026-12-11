@@ -12,6 +12,7 @@ thresholds with hysteresis.
 
 import time
 import threading
+from pathlib import Path
 from typing import Optional, Callable, Dict, Any
 from .ec import MSIECController, FanMode
 
@@ -23,6 +24,22 @@ DEFAULT_POLICY = {
     "advanced_off": 68,      # °C — back to auto below this
     "silent_max": 55,        # °C — drop to silent below this when enabled
 }
+
+
+# Written by ScenarioManager.apply_scenario (GUI tile click / CLI) so the
+# governor — a separate root process — can tell "a human just picked a
+# scenario" apart from "these are the values I wrote myself". Comparing
+# fan_mode/cooler_boost alone can't: the scenario often sets the exact
+# values the governor last applied, and then it would step the fans down
+# on the next in-game temperature dip.
+MANUAL_STAMP = Path("/tmp/msi-center-linux-manual-stamp")
+
+
+def touch_manual_stamp() -> None:
+    try:
+        MANUAL_STAMP.write_text(str(time.time()))
+    except OSError:
+        pass
 
 
 class ThermalGovernor:
@@ -57,11 +74,16 @@ class ThermalGovernor:
         self.quiet_when_cool = quiet_when_cool
         self.interval = interval
         self._stop = threading.Event()
-        # (fan_mode, cooler_boost) as of our last write. None = adopt the
-        # current EC state as baseline on the first run. If the live state
-        # ever differs from this, someone else (Fn+arrow hotkey, CLI, GUI)
-        # changed it by hand — we stand by instead of fighting them.
+        # (fan_mode, cooler_boost, shift_mode) as of our last write. None =
+        # adopt the current EC state as baseline on the first run. If the
+        # live state ever differs from this, someone else (Fn+arrow hotkey,
+        # CLI, GUI scenario click) changed it by hand — we stand by instead
+        # of fighting them. shift_mode is part of the fingerprint because a
+        # scenario click always changes it even when fan values coincide.
         self._last_applied: Optional[tuple] = None
+        # wall-clock time of our last EC write; a manual stamp newer than
+        # this means a scenario was applied after our last write
+        self._last_apply = 0.0
 
     def _peak_temp(self) -> int:
         """Hottest of CPU and GPU — the GPU often leads on this hardware."""
@@ -99,11 +121,19 @@ class ThermalGovernor:
 
         # Manual-override detection: if the live EC state differs from what
         # this governor last wrote, a human set it (Fn+Up hotkey, CLI, GUI).
+        # A scenario apply also touches MANUAL_STAMP, which covers the case
+        # where the scenario sets the exact fan values we last wrote.
         # Stand by below the cooler-boost safety line instead of fighting.
-        current = (self.ec.fan_mode, bool(self.ec.cooler_boost))
+        current = (self.ec.fan_mode, bool(self.ec.cooler_boost), self.ec.shift_mode)
         if self._last_applied is None:
             self._last_applied = current
         manual_override = current != self._last_applied
+        try:
+            stamp = float(MANUAL_STAMP.read_text().strip())
+        except (OSError, ValueError):
+            stamp = 0.0
+        if stamp > self._last_apply:
+            manual_override = True
         if manual_override and t < self.policy["cooler_boost_on"]:
             return {
                 "cpu_temp": self.ec.cpu_temp,
@@ -146,7 +176,9 @@ class ThermalGovernor:
                 self.ec.fan_mode = FanMode.SILENT
                 applied = True
 
-        self._last_applied = (self.ec.fan_mode, bool(self.ec.cooler_boost))
+        self._last_applied = (self.ec.fan_mode, bool(self.ec.cooler_boost),
+                              self.ec.shift_mode)
+        self._last_apply = time.time()
         return {
             "cpu_temp": self.ec.cpu_temp,
             "gpu_temp": getattr(self.ec, "gpu_temp", None),

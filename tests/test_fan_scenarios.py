@@ -32,6 +32,13 @@ def governor_at(temp, **kw):
     return ThermalGovernor(ec=ec, **kw), ec
 
 
+@pytest.fixture(autouse=True)
+def _isolated_manual_stamp(tmp_path, monkeypatch):
+    """Never let the real /tmp stamp leak into governor tests."""
+    import msi_center_linux.fan as fan_mod
+    monkeypatch.setattr(fan_mod, "MANUAL_STAMP", tmp_path / "stamp")
+
+
 def test_hot_enables_cooler_boost():
     gov, ec = governor_at(90)
     s = gov.apply_once()
@@ -181,6 +188,39 @@ def test_manual_override_is_respected_below_safety_line():
     assert s["changed"] is False
     assert ec.cooler_boost is True     # not fought
     assert ec.fan_mode == FanMode.ADVANCED
+
+
+def test_shift_mode_change_alone_counts_as_manual():
+    gov, ec = governor_at(50)
+    gov.apply_once()                        # baseline adopted
+    ec.shift_mode = ShiftMode.TURBO         # e.g. profile change from the battery page
+    s = gov.apply_once()
+    assert s["manual_override"] is True
+    assert s["changed"] is False
+
+
+def test_scenario_stamp_stands_by_even_when_fan_values_match():
+    import msi_center_linux.fan as fan_mod
+    gov, ec = governor_at(90)               # governor applies boost itself
+    s1 = gov.apply_once()
+    assert s1["target"] == "boost"
+    # user clicks "Extreme Performance": scenario sets the SAME fan values
+    # the governor just wrote (advanced+boost) but touches the stamp
+    ec.shift_mode = ShiftMode.TURBO
+    fan_mod.touch_manual_stamp()
+    ec._temp = 54                           # in-game menu dip
+    s2 = gov.apply_once()
+    assert s2["manual_override"] is True
+    assert s2["changed"] is False
+    assert ec.fan_mode == FanMode.ADVANCED
+    assert ec.cooler_boost is True          # fans NOT turned off
+
+
+def test_no_stamp_governor_manages_normally():
+    gov, ec = governor_at(40)
+    s = gov.apply_once()                    # no stamp file -> stamp=0 -> manages
+    assert s["target"] == "silent"
+    assert ec.fan_mode == FanMode.SILENT
 
 
 def test_safety_line_still_forces_boost_despite_manual_override():
