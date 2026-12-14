@@ -131,13 +131,25 @@ def cmd_fan(args) -> int:
         governor = ThermalGovernor(ec, interval=args.interval,
                                     quiet_when_cool=not args.no_quiet)
 
+        last = None
+
         def report(s):
+            nonlocal last
             if "error" in s:
                 print(f"error: {s['error']}")
-            else:
-                print(f"cpu={s['cpu_temp']}°C -> {s['target']} "
-                      f"(mode={s['fan_mode']}, boost={'on' if s['cooler_boost'] else 'off'})"
-                      + (" [applied]" if s.get("changed") else ""))
+                last = None
+                return
+            # The governor polls every 5 s. Log the initial state and each
+            # target/mode transition, not the same steady reading 17k times a
+            # day.
+            sig = (s["target"], s["fan_mode"], s["cooler_boost"],
+                   bool(s.get("manual_override")))
+            if not s.get("changed") and sig == last:
+                return
+            last = sig
+            print(f"cpu={s['cpu_temp']}°C -> {s['target']} "
+                  f"(mode={s['fan_mode']}, boost={'on' if s['cooler_boost'] else 'off'})"
+                  + (" [applied]" if s.get("changed") else ""))
 
         print("Thermal governor running (Ctrl+C to stop). "
           "Note: needs write access to the EC (run with sudo or the shipped polkit rule).")
@@ -217,6 +229,10 @@ def cmd_scenario(args) -> int:
                 print(f"Applied active scenario: {mgr._active}")
             else:
                 print(f"No active scenario applied: {result.get('error')}")
+        # No saved custom scenario is a normal first-boot state, not a
+        # service failure; the fan governor still starts from the live EC.
+        if not result["ok"] and result.get("error") == "no active scenario":
+            return 0
         return 0 if result["ok"] else 1
     elif args.status:
         status = mgr.get_status()
