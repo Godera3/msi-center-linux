@@ -1,34 +1,76 @@
-"""Performance page: scenario tiles, fan control, governor band, EC toggles,
-manual-override indicator."""
+"""Performance page — Cockpit edition.
+
+Scenario tiles, a real fan-curve editor, Cooler Boost rotor, EC toggles and the
+thermal governor band. Every EC call is the same one the previous GUI made
+(`apply_scenario`, `fan_mode`, `cooler_boost`, `webcam_enabled`, `swap_fn_win`,
+`ThermalGovernor`); writes stay asynchronous and the manual-override chip logic
+(`get_status()["matches"]`) is unchanged.
+
+The fan-curve write is the one genuinely new hardware surface, so it lives
+behind a single seam — `FanCurveAdapter` — that probes the controller for
+`fan_curve` / `set_fan_curve`. If the backend has neither, the editor still
+works as a labelled PREVIEW and Apply stays disabled; nothing is guessed.
+"""
+
+from __future__ import annotations
 
 import threading
 import time
 
 from PyQt6.QtCore import pyqtSignal
-from PyQt6.QtWidgets import QVBoxLayout, QHBoxLayout, QGridLayout, QLabel
+from PyQt6.QtWidgets import QHBoxLayout, QSizePolicy, QVBoxLayout
 
 from msi_center_linux.ec import FanMode
-from msi_center_linux.scenarios import create_default_manager
 from msi_center_linux.fan import ThermalGovernor
+from msi_center_linux.scenarios import create_default_manager
 
-from .theme import WARN
+from . import fx, theme
+from .instruments import BoostRotor, FanCurveEditor, GovernorBand
 from .widgets import (
-    Card, Page, ScenarioTile, SegmentedControl, Switch, GovernorBand, make_chip,
+    Card, Chip, Label, Page, ScenarioTile, SegmentedControl, Switch, make_button, make_chip,
 )
 
 SCENARIO_KEYS = ("extreme_performance", "balanced", "silent", "super_battery")
-SCENARIO_GLYPHS = {
-    "extreme_performance": "⚡",
-    "balanced": "⚖",
-    "silent": "☾",
-    "super_battery": "▮",
-}
+SCENARIO_ICONS = {"extreme_performance": "bolt", "balanced": "balance", "silent": "moon",
+                  "super_battery": "leaf"}
 GOVERNOR_THRESHOLDS = (55, 68, 75, 78, 85)
 STATUS_POLL_S = 4.0   # get_status() also reads the power profile: keep it off every tick
+MAX_RPM = float(theme.FAN_MAX_RPM)
 
-OVERRIDE_CSS = (f"background: rgba(245,185,66,0.12); border: 1px solid {WARN}; "
-                f"border-radius: 11px; padding: 3px 11px; color: {WARN}; "
-                f"font-weight: 700; font-size: 12px;")
+
+class FanCurveAdapter:
+    """The only place that knows how a fan curve reaches the EC.
+
+    Contract it probes for on the controller (all optional):
+        ec.fan_curve                      -> [(temp_c, speed_pct), …]
+        ec.set_fan_curve([(temp_c, pct)]) -> (ok, message) | anything truthy
+
+    The editor works in (°C, RPM); `pct = rpm / MAX_RPM * 100` is the one
+    conversion, here. Nothing is written unless the controller exposes it."""
+
+    def __init__(self, ec):
+        self.ec = ec
+
+    @property
+    def can_read(self) -> bool:
+        return getattr(self.ec, "fan_curve", None) is not None
+
+    @property
+    def can_write(self) -> bool:
+        return callable(getattr(self.ec, "set_fan_curve", None))
+
+    def read(self):
+        raw = getattr(self.ec, "fan_curve", None)
+        if raw is None:
+            return None
+        return [(float(t), float(p) / 100.0 * MAX_RPM) for t, p in raw]
+
+    def write(self, points):
+        pct = [(round(t), round(max(0.0, min(100.0, r / MAX_RPM * 100.0)))) for t, r in points]
+        res = self.ec.set_fan_curve(pct)
+        if isinstance(res, tuple) and len(res) >= 2 and isinstance(res[0], bool):
+            return res
+        return (True, f"Fan curve applied ({len(pct)} points)")
 
 
 class PerformancePage(Page):
@@ -41,79 +83,117 @@ class PerformancePage(Page):
         self.governor_temp.connect(self._on_governor_temp)
         self.mgr = create_default_manager()
         self.ec = self.mgr.ec
+        self.curve_io = FanCurveAdapter(self.ec)
         self._governor = None
         self._governor_thread = None
         self._status_checked = 0.0
         self._matches = True
+        self._curve_seeded = False
 
-        root = QVBoxLayout(self)
-        root.setContentsMargins(28, 24, 28, 24)
-        root.setSpacing(14)
-        root.addLayout(self.header("Performance", "Scenarios, fan control, and EC toggles"))
+        root = self.scrolled_root(my=14, spacing=10)
 
-        row1 = QHBoxLayout()
-        row1.setSpacing(14)
-
-        sc_card = Card("User scenario")
-        self.override_chip = make_chip("manual override (Fn key / CLI) — live state differs from active scenario")
-        self.override_chip.setStyleSheet(OVERRIDE_CSS)
+        head = self.header("Performance", "Scenarios, fan curve and EC toggles")
+        self.override_chip = Chip("manual override", "warn", dot=True)
+        self.override_chip.setToolTip("Manual override (Fn key / CLI) — the live EC state differs "
+                                      "from the active scenario.")
         self.override_chip.hide()
-        sc_card.add_header_widget(self.override_chip)
-        grid = QGridLayout()
+        self.fw_chip = make_chip("FW —")
+        head.add_right(self.override_chip)
+        head.add_right(self.fw_chip)
+        root.addWidget(head)
+
+        # ── scenarios ──
+        sc_card = Card("User scenario", pad=(16, 12, 16, 14))
+        self.scenario_status = Label("", "sub")
+        sc_card.add_header_widget(self.scenario_status)
+        grid = QHBoxLayout()
         grid.setSpacing(12)
         self.scenario_tiles = {}
-        for i, key in enumerate(SCENARIO_KEYS):
+        for key in SCENARIO_KEYS:
             sc = self.mgr.scenarios[key]
-            tile = ScenarioTile(SCENARIO_GLYPHS.get(key, "●"), sc.name, sc.description)
+            tile = ScenarioTile(SCENARIO_ICONS[key], sc.name, sc.description, compact=True)
             tile.setToolTip(sc.description)
             tile.clicked.connect(lambda k=key: self.apply_scenario(k))
-            grid.addWidget(tile, i // 2, i % 2)
+            grid.addWidget(tile, 1)
             self.scenario_tiles[key] = tile
-        grid.setColumnStretch(0, 1)
-        grid.setColumnStretch(1, 1)
-        sc_card.body().addLayout(grid, 1)
-        self.scenario_status = QLabel("")
-        self.scenario_status.setObjectName("subLabel")
-        self.scenario_status.setWordWrap(True)
-        sc_card.body().addWidget(self.scenario_status)
-        row1.addWidget(sc_card, 5)
+        sc_card.body().addLayout(grid)
+        root.addWidget(sc_card)
 
-        right = QVBoxLayout()
-        right.setSpacing(14)
+        # ── fan curve + right column ──
+        mid = QHBoxLayout()
+        mid.setSpacing(12)
 
-        fan_card = Card("Fan control")
+        fan_card = Card("Fan curve", hero=True)
+        self.curve_chip = Chip("", "neutral")
+        self.curve_chip.hide()
+        self.readout = Label("", "mono")
         self.fan_seg = SegmentedControl([
             (FanMode.AUTO, "Auto"),
             (FanMode.SILENT, "Silent"),
             (FanMode.ADVANCED, "Advanced"),
         ])
         self.fan_seg.changed.connect(self.set_fan_mode)
-        seg_row = QHBoxLayout()
-        seg_row.addWidget(self.fan_seg)
-        seg_row.addStretch(1)
-        fan_card.body().addLayout(seg_row)
+        fan_card.add_header_widget(self.fan_seg)
+
+        self.editor = FanCurveEditor(MAX_RPM)
+        self.editor.setMinimumHeight(170)
+        self.editor.editing.connect(self._curve_edited)
+        self.editor.changed.connect(self._curve_edited)
+        fan_card.body().addWidget(self.editor, 1)
+
+        pre = QHBoxLayout()
+        pre.setSpacing(8)
+        for name, label in (("silent", "Silent"), ("balanced", "Balanced"), ("performance", "Performance")):
+            b = make_button(label, "quiet")
+            b.clicked.connect(lambda _c=False, n=name: self._preset(n))
+            pre.addWidget(b)
+        pre.addStretch(1)
+        pre.addWidget(self.curve_chip)
+        fan_card.body().addLayout(pre)
+
+        ctl = QHBoxLayout()
+        ctl.setSpacing(8)
+        self.readout.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        ctl.addWidget(self.readout, 1)
+        self.revert_btn = make_button("Revert")
+        self.revert_btn.clicked.connect(self._revert)
+        self.apply_btn = make_button("Apply curve", "primary")
+        self.apply_btn.clicked.connect(self.apply_curve)
+        ctl.addWidget(self.revert_btn)
+        ctl.addWidget(self.apply_btn)
+        fan_card.body().addLayout(ctl)
+        self.editor.setToolTip("Drag points · double-click to add or remove · arrow keys nudge.\n"
+                               "The hatched no-go zone is a GUI-side guard that keeps the curve above a safe "
+                               "minimum fan speed;\nit does not replace the EC's own thermal protection.")
+        mid.addWidget(fan_card, 5)
+
+        right = QVBoxLayout()
+        right.setSpacing(12)
+
+        boost_card = Card("Cooler Boost")
+        self.rotor = BoostRotor()
+        self.rotor.setMinimumHeight(104)
+        boost_card.body().addWidget(self.rotor, 1)
         self.boost_sw = Switch("Cooler Boost")
         self.boost_sw.clicked.connect(self.toggle_boost)
-        fan_card.body().addWidget(self.boost_sw)
-        right.addWidget(fan_card)
+        boost_card.body().addWidget(self.boost_sw)
+        self.boost_sw.setToolTip("Runs the fans at full speed until you turn it off.")
+        right.addWidget(boost_card, 3)
 
         ec_card = Card("Embedded controller")
-        self.fw_chip = make_chip("FW —")
-        ec_card.add_header_widget(self.fw_chip)
         self.webcam_sw = Switch("Webcam enabled")
         self.webcam_sw.clicked.connect(self.toggle_webcam)
         self.swap_sw = Switch("Swap Fn / Win keys")
         self.swap_sw.clicked.connect(self.toggle_swap)
         ec_card.body().addWidget(self.webcam_sw)
         ec_card.body().addWidget(self.swap_sw)
-        right.addWidget(ec_card)
-        right.addStretch(1)
-        row1.addLayout(right, 4)
-        root.addLayout(row1)
+        right.addWidget(ec_card, 2)
+        mid.addLayout(right, 2)
+        root.addLayout(mid, 1)
 
+        # ── governor ──
         gov_card = Card("Thermal governor")
-        self.governor_status = QLabel("off")
-        self.governor_status.setObjectName("subLabel")
+        self.governor_status = Label("off", "mono")
         gov_card.add_header_widget(self.governor_status)
         self.governor_sw = Switch("Auto")
         self.governor_sw.setToolTip(
@@ -125,20 +205,84 @@ class PerformancePage(Page):
         gov_card.body().addWidget(self.band)
         root.addWidget(gov_card)
 
-        root.addStretch(1)
+        self._setup_curve()
         self.refresh()
+
+    # ── fan curve ──
+    def _setup_curve(self):
+        if self.curve_io.can_read:
+            try:
+                pts = self.curve_io.read()
+                if pts:
+                    self.editor.set_points(pts, applied=True)
+                    self._curve_seeded = True
+            except Exception as e:
+                self.curve_note.setText(f"Could not read the EC fan curve: {e}")
+        if not self.curve_io.can_write:
+            self.curve_chip.set("preview only", "info")
+            self.curve_chip.show()
+            self.curve_chip.setToolTip("This backend exposes no fan-curve write, so edits can be previewed "
+                                       "but not applied.")
+        self._curve_edited()
+
+    def _curve_edited(self, *_):
+        dirty = self.editor.is_dirty()
+        self.apply_btn.setEnabled(dirty and self.curve_io.can_write)
+        self.revert_btn.setEnabled(dirty)
+        if self.curve_io.can_write:
+            if dirty:
+                self.curve_chip.set("unsaved", "warn")
+                self.curve_chip.show()
+            else:
+                self.curve_chip.hide()
+        self._update_readout()
+
+    def _update_readout(self):
+        t = self._cpu_temp
+        if t is None:
+            self.readout.setText("")
+            return
+        self.readout.setText(f"CPU {t:.0f}°C → {fx.fmt_rpm(self.editor.predicted_rpm(t))} RPM on this curve")
+
+    _cpu_temp = None
+
+    def _preset(self, name):
+        self.editor.set_points(fx.preset_curve(name, MAX_RPM))
+        self._curve_edited()
+
+    def _revert(self):
+        self.editor.set_points(self.editor._applied)
+        self._curve_edited()
+
+    def apply_curve(self):
+        pts = self.editor.points()
+
+        def _done(r):
+            ok, msg = r if isinstance(r, tuple) else (True, "Applied")
+            if ok:
+                self.editor.mark_applied()
+            self.scenario_status.setText(msg)
+            self._curve_edited()
+
+        self.async_write(lambda: self.curve_io.write(pts), self.scenario_status, on_done=_done)
 
     # ── actions ──
     def apply_scenario(self, key):
-        self.async_write(lambda: self.mgr.apply_scenario(key), self.scenario_status,
-                         on_done=lambda r: self._scenario_done(key, r))
+        tile = self.scenario_tiles[key]
+        tile.set_busy(True)
+        w = self.async_write(lambda: self.mgr.apply_scenario(key), self.scenario_status,
+                             on_done=lambda r: self._scenario_done(key, r))
+        w.failed.connect(lambda _m: tile.set_busy(False))
 
     def _scenario_done(self, key, r):
         self._status_checked = 0.0     # re-evaluate the override chip right away
+        tile = self.scenario_tiles[key]
+        tile.set_busy(False)
         if r["ok"]:
+            tile.flash_applied()
             self.scenario_status.setText(f"Applied {key.replace('_', ' ')}.")
         else:
-            failed = {k: v for k, v in r["steps"].items() if not v.startswith("ok")}
+            failed = {k: v for k, v in r["steps"].items() if not str(v).startswith("ok")}
             self.scenario_status.setText(f"Partial failure: {failed}")
 
     def set_fan_mode(self, mode):
@@ -147,6 +291,8 @@ class PerformancePage(Page):
 
     def toggle_boost(self, checked):
         self._status_checked = 0.0
+        self.rotor.set_on(checked)            # optimistic; refresh() restores the truth after the write
+        self.editor.set_locked(checked, "Cooler Boost is on — fans run at maximum" if checked else "")
         self.async_write(lambda: setattr(self.ec, "cooler_boost", checked), self.scenario_status)
 
     def toggle_webcam(self, checked):
@@ -209,7 +355,10 @@ class PerformancePage(Page):
     def refresh(self):
         try:
             self.fan_seg.set_value(self.ec.fan_mode)
-            self.boost_sw.setChecked(self.ec.cooler_boost)
+            boost = bool(self.ec.cooler_boost)
+            self.boost_sw.setChecked(boost)
+            self.rotor.set_on(boost)
+            self.editor.set_locked(boost, "Cooler Boost is on — fans run at maximum" if boost else "")
             self.webcam_sw.setChecked(self.ec.webcam_enabled)
             self.swap_sw.setChecked(self.ec.fn_win_swapped)
             self.fw_chip.setText(f"FW {self.ec.fw_version}")
@@ -217,7 +366,11 @@ class PerformancePage(Page):
             active = self.mgr._active
             for key, tile in self.scenario_tiles.items():
                 tile.set_active(key == active)
-            self.band.set_temp(self.ec.cpu_temp)
+            t = self.ec.cpu_temp
+            self._cpu_temp = None if t is None else float(t)
+            self.band.set_temp(t)
+            self.editor.set_live(t)
+            self._update_readout()
             self._update_override()
         except Exception as e:
             self.scenario_status.setText(f"EC read error: {e}")

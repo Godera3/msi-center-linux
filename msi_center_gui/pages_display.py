@@ -1,22 +1,27 @@
-"""Display page: arrangement, outputs/modes, internal brightness, external DDC/CI.
+"""Display page — Cockpit edition: arrangement, outputs/modes, internal
+brightness, external DDC/CI.
 
-refresh() is light: sysfs reads + one xrandr query only. DDC detection (slow)
-runs in a Worker, once at build and on the Re-scan button. No gamma UI by design.
-"""
+refresh() stays light: sysfs reads + one xrandr query only. DDC detection
+(slow) runs in a Worker, once at build and on the Re-scan button. No gamma UI
+by design. Logic is the previous page's; only the surface is new."""
+
+from __future__ import annotations
 
 import shutil
 
-from PyQt6.QtCore import Qt
-from PyQt6.QtWidgets import (
-    QComboBox, QFrame, QHBoxLayout, QLabel, QSlider, QVBoxLayout,
-)
+from PyQt6.QtCore import QRectF, Qt
+from PyQt6.QtGui import QPainter, QPen
+from PyQt6.QtWidgets import QGridLayout, QHBoxLayout, QVBoxLayout, QWidget
 
 from msi_center_linux.color import ColorController
 from msi_center_linux.display import DisplayController
 
-from .theme import OK, TEXT_FAINT, WARN
+from . import demo
+from .instruments import BrightnessCurve
+from .theme import GREEN, HAIR, INSET, TEXT_FAINT, qc
 from .widgets import (
-    Card, Page, SegmentedControl, Worker, hrow, make_button, make_chip,
+    Button, Card, Chip, Dropdown, GlowSlider, Label, Page, SegmentedControl, StatusLight, Worker,
+    make_button, make_chip, rounded,
 )
 
 ARRANGEMENTS = [
@@ -45,6 +50,22 @@ def _pair(d, key):
     return None, None
 
 
+DDC_HINT = "Brightness is sent to the monitor when you release the slider."
+
+
+class _Well(QWidget):
+    """Inset tile used for an external monitor."""
+
+    def paintEvent(self, event):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        r = QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
+        path = rounded(r, 10)
+        p.fillPath(path, qc(INSET, 255))
+        p.setPen(QPen(qc(HAIR, 255), 1.0))
+        p.drawPath(path)
+
+
 class DisplayPage(Page):
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -56,13 +77,13 @@ class DisplayPage(Page):
         self._mode_sig = None
         self._ddc_worker = None
         self._ddc_loaded = False
-        self._ddc_ok = shutil.which("ddcutil") is not None   # no status() call in refresh
+        # no status() call in refresh; demo mode pretends ddcutil is installed
+        self._ddc_ok = demo.active() or shutil.which("ddcutil") is not None
 
-        root = QVBoxLayout(self)
-        root.setContentsMargins(28, 24, 28, 24)
-        root.setSpacing(14)
-        root.addLayout(self.header("Display", "Screen arrangement, modes, and brightness"))
+        root = self.scrolled_root(my=14, spacing=10)
+        root.addWidget(self.header("Display", "Screen arrangement, modes, and brightness"))
 
+        self._cards_host = root
         # ── 1. arrangement ──
         arr_card = Card("Screen arrangement")
         self.arr_chip = make_chip("—")
@@ -70,14 +91,15 @@ class DisplayPage(Page):
         self.arr_seg = SegmentedControl(ARRANGEMENTS)
         self.arr_seg.changed.connect(self._set_arrangement)
         seg_row = QHBoxLayout()
+        seg_row.setSpacing(16)
         seg_row.addWidget(self.arr_seg)
-        seg_row.addStretch(1)
+        self.arr_status = Label("Same cycle as the Fn+F11 key.", "sub", wrap=True)
+        seg_row.addWidget(self.arr_status, 1)
         arr_card.body().addLayout(seg_row)
-        self.arr_status = QLabel("Same cycle as the Fn+F11 key.")
-        self.arr_status.setObjectName("subLabel")
-        self.arr_status.setWordWrap(True)
-        arr_card.body().addWidget(self.arr_status)
         root.addWidget(arr_card)
+        mid = QHBoxLayout()
+        mid.setSpacing(12)
+        root.addLayout(mid)
 
         # ── 2. outputs ──
         out_card = Card("Outputs (X11)")
@@ -86,68 +108,61 @@ class DisplayPage(Page):
         self.rows_box = QVBoxLayout()
         self.rows_box.setSpacing(6)
         out_card.body().addLayout(self.rows_box)
-        out_row = hrow()
-        out_row.addWidget(QLabel("Output"))
-        self.output_combo = QComboBox()
+        out_grid = QGridLayout()
+        out_grid.setHorizontalSpacing(12)
+        out_grid.setVerticalSpacing(8)
+        self.output_combo = Dropdown()
         self.output_combo.setMinimumWidth(110)
         self.output_combo.currentIndexChanged.connect(lambda _i: self._fill_modes())
-        out_row.addWidget(self.output_combo)
-        out_row.addWidget(QLabel("Mode"))
-        self.mode_combo = QComboBox()
-        out_row.addWidget(self.mode_combo, 1)
-        self.apply_btn = make_button("Apply mode")
+        self.mode_combo = Dropdown()
+        self.mode_combo.setMinimumWidth(120)
+        out_grid.addWidget(Label("Output", "sub"), 0, 0)
+        out_grid.addWidget(self.output_combo, 0, 1)
+        out_grid.addWidget(Label("Mode", "sub"), 1, 0)
+        out_grid.addWidget(self.mode_combo, 1, 1)
+        out_grid.setColumnStretch(1, 1)
+        out_card.body().addLayout(out_grid)
+        arow = QHBoxLayout()
+        arow.setSpacing(12)
+        self.apply_btn = make_button("Apply mode", "primary")
         self.apply_btn.clicked.connect(self._apply_mode)
-        out_row.addWidget(self.apply_btn)
-        out_card.body().addLayout(out_row)
-        self.mode_status = QLabel("")
-        self.mode_status.setObjectName("subLabel")
-        self.mode_status.setWordWrap(True)
-        out_card.body().addWidget(self.mode_status)
-        root.addWidget(out_card)
+        arow.addWidget(self.apply_btn)
+        self.mode_status = Label("", "sub", wrap=True)
+        arow.addWidget(self.mode_status, 1)
+        out_card.body().addLayout(arow)
+        mid.addWidget(out_card, 1)
 
         # ── 3. internal brightness ──
         bl_card = Card("Internal panel brightness")
-        bl_row = hrow()
-        sun = QLabel("☀")
-        sun.setStyleSheet(f"font-size: 20px; color: {WARN};")
-        bl_row.addWidget(sun)
-        self.brightness_slider = QSlider(Qt.Orientation.Horizontal)
-        self.brightness_slider.setRange(1, 100)
-        self.brightness_slider.setValue(80)
+        self.brightness_label = Chip("—", "neutral")
+        bl_card.add_header_widget(self.brightness_label)
+        self.brightness_slider = GlowSlider(1, 100, 80)
+        self.brightness_slider.setTicks([(1, "1%"), (25, "25"), (50, "50"), (75, "75"), (100, "100")])
         self.brightness_slider.sliderReleased.connect(self._apply_brightness)
-        self.brightness_slider.valueChanged.connect(
-            lambda v: self.brightness_label.setText(f"{v}%")
-            if self.brightness_slider.isSliderDown() else None)
-        bl_row.addWidget(self.brightness_slider, 1)
-        self.brightness_label = QLabel("—")
-        self.brightness_label.setObjectName("bigValue")
-        self.brightness_label.setStyleSheet("font-size: 22px;")
-        self.brightness_label.setMinimumWidth(64)
-        self.brightness_label.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
-        bl_row.addWidget(self.brightness_label)
-        bl_card.body().addLayout(bl_row)
-        self.brightness_status = QLabel("Applies when you release the slider.")
-        self.brightness_status.setObjectName("subLabel")
+        self.brightness_slider.valueChanged.connect(self._brightness_moved)
+        bl_card.body().addWidget(self.brightness_slider)
+        self.curve = BrightnessCurve()
+        self.curve.setMinimumHeight(78)
+        bl_card.body().addWidget(self.curve)
+        self.brightness_status = Label("Applies when you release the slider.", "sub", wrap=True)
         bl_card.body().addWidget(self.brightness_status)
-        root.addWidget(bl_card)
+        mid.addWidget(bl_card, 1)
 
         # ── 4. external monitors (DDC/CI) ──
         ddc_card = Card("External monitors (DDC/CI)")
         self.ddc_chip = make_chip("—")
         ddc_card.add_header_widget(self.ddc_chip)
-        self.rescan_btn = make_button("Re-scan")
+        self.rescan_btn = make_button("Re-scan", "ghost")
         self.rescan_btn.clicked.connect(self._scan_ddc)
         ddc_card.add_header_widget(self.rescan_btn)
         self.ddc_box = QVBoxLayout()
         self.ddc_box.setSpacing(10)
         ddc_card.body().addLayout(self.ddc_box)
-        self.ddc_info = QLabel("")
-        self.ddc_info.setObjectName("subLabel")
-        self.ddc_info.setWordWrap(True)
+        self.ddc_info = Label("", "sub", wrap=True)
         ddc_card.body().addWidget(self.ddc_info)
         root.addWidget(ddc_card)
-
         root.addStretch(1)
+
         self.refresh()
         self._scan_ddc()
 
@@ -156,8 +171,7 @@ class DisplayPage(Page):
         def _write():
             new = self.dc.set_arrangement(mode)
             return (True, f"Arrangement: {ARR_LABEL.get(new, new)}")
-        self.async_write(_write, self.arr_status,
-                         on_done=lambda r: self.arr_status.setText(r[1]))
+        self.async_write(_write, self.arr_status, on_done=lambda r: self.arr_status.setText(r[1]))
 
     # ───────────── modes ─────────────
     def _active_outputs(self):
@@ -187,6 +201,7 @@ class DisplayPage(Page):
         if items:
             self.mode_combo.setCurrentIndex(pick)
         self.mode_combo.blockSignals(False)
+        self.mode_combo.update()
         self.apply_btn.setEnabled(bool(items))
 
     def _apply_mode(self):
@@ -201,12 +216,21 @@ class DisplayPage(Page):
                          on_done=lambda _: self.mode_status.setText(f"{name} → {mode} @ {rate:g} Hz"))
 
     # ───────────── internal brightness ─────────────
+    def _brightness_moved(self, v):
+        self.curve.set_value(v, animate=False)
+        if self.brightness_slider.isSliderDown():
+            self.brightness_label.setText(f"{v}%")
+
     def _apply_brightness(self):
         pct = self.brightness_slider.value()
         self.async_write(lambda: self.dc.set_brightness_percent(pct), self.brightness_status,
                          on_done=lambda got: self.brightness_status.setText(f"Brightness {got}%"))
 
     # ───────────── DDC/CI (heavy: Worker only) ─────────────
+    def _info(self, text: str):
+        self.ddc_info.setText(text)
+        self.ddc_info.setVisible(bool(text))
+
     def _scan_ddc(self):
         if not self._ddc_ok:
             self._show_ddc(None)
@@ -215,7 +239,7 @@ class DisplayPage(Page):
             return
         self.rescan_btn.setEnabled(False)
         self.ddc_chip.setText("scanning…")
-        self.ddc_info.setText("Querying monitors over the i2c bus (takes a few seconds)…")
+        self._info("Querying monitors over the i2c bus (takes a few seconds)…")
         w = Worker(lambda: self.cc.ddc_summary(force=True), self)
         w.done.connect(self._show_ddc)
         w.failed.connect(lambda m: self._ddc_failed(m))
@@ -226,16 +250,16 @@ class DisplayPage(Page):
 
     def _ddc_failed(self, msg):
         self.rescan_btn.setEnabled(True)
-        self.ddc_chip.setText("error")
-        self.ddc_info.setText(f"DDC/CI scan failed: {msg}")
+        self.ddc_chip.set("error", "bad")
+        self._info(f"DDC/CI scan failed: {msg}")
         self.notify(f"DDC/CI scan failed: {msg}", "bad")
 
     def _show_ddc(self, result):
         self.rescan_btn.setEnabled(self._ddc_ok)
         _clear(self.ddc_box)
         if not self._ddc_ok:
-            self.ddc_chip.setText("ddcutil missing")
-            self.ddc_info.setText("ddcutil is not installed, so external monitors can't be "
+            self.ddc_chip.set("ddcutil missing", "warn")
+            self._info("ddcutil is not installed, so external monitors can't be "
                                   "controlled. Install it with: sudo apt install ddcutil")
             return
         if isinstance(result, dict):
@@ -243,71 +267,56 @@ class DisplayPage(Page):
         displays = list(result or [])
         self._ddc_loaded = True
         if not displays:
-            self.ddc_chip.setText("none")
-            self.ddc_info.setText("No DDC/CI-capable external monitor detected. "
+            self.ddc_chip.set("none", "neutral")
+            self._info("No DDC/CI-capable external monitor detected. "
                                   "Some monitors, docks and HDMI cables don't pass DDC/CI.")
             return
-        self.ddc_chip.setText(f"{len(displays)} detected")
-        self.ddc_info.setText("Brightness is sent to the monitor when you release the slider.")
+        self.ddc_chip.set(f"{len(displays)} detected", "ok")
+        self._info("")
         for d in displays:
             self.ddc_box.addWidget(self._ddc_panel(d))
 
-    def _ddc_panel(self, d) -> QFrame:
-        panel = QFrame()
-        panel.setObjectName("tile")
+    def _ddc_panel(self, d) -> QWidget:
+        panel = _Well()
         lay = QVBoxLayout(panel)
-        lay.setContentsMargins(14, 12, 14, 12)
+        lay.setContentsMargins(14, 10, 14, 8)
         lay.setSpacing(6)
 
         name = " ".join(x for x in (d.get("manufacturer"), d.get("model")) if x) or "Unknown monitor"
-        title = QLabel(name)
-        title.setStyleSheet("font-size: 15px; font-weight: 800;")
-        lay.addWidget(title)
-
         bc, bm = _pair(d, "brightness")
         cc_, cm = _pair(d, "contrast")
+        head = QHBoxLayout()
+        head.setSpacing(6)
+        head.addWidget(Label(name, "heading"))
+        head.addStretch(1)
+        head.addWidget(make_chip(f"Brightness · {bc}/{bm}" if bc is not None else "Brightness · —"))
+        head.addWidget(make_chip(f"Contrast · {cc_}/{cm}" if cc_ is not None else "Contrast · —"))
+        lay.addLayout(head)
         facts = [
             ("Serial", d.get("serial") or "—"),
             ("i2c bus", d.get("i2c_bus", "—")),
             ("Connector", d.get("drm_connector") or "—"),
             ("VCP", d.get("vcp_version") or "—"),
-            ("Brightness", f"{bc}/{bm}" if bc is not None else "—"),
-            ("Contrast", f"{cc_}/{cm}" if cc_ is not None else "—"),
         ]
         chips = QHBoxLayout()
-        chips.setSpacing(8)
+        chips.setSpacing(6)
         for k, v in facts:
             chips.addWidget(make_chip(f"{k} · {v}"))
         chips.addStretch(1)
         lay.addLayout(chips)
 
-        row = hrow()
-        sun = QLabel("☀")
-        sun.setStyleSheet(f"font-size: 18px; color: {WARN};")
-        row.addWidget(sun)
-        slider = QSlider(Qt.Orientation.Horizontal)
-        slider.setRange(0, 100)
+        slider = GlowSlider(0, 100, 50)
+        slider.setTicks([(0, "0"), (50, "50"), (100, "100")])
         if bc is not None and bm:
             slider.setValue(int(round(100.0 * bc / bm)))
         else:
             slider.setEnabled(False)
-        row.addWidget(slider, 1)
-        pct = QLabel(f"{slider.value()}%" if slider.isEnabled() else "—")
-        pct.setObjectName("bigValue")
-        pct.setStyleSheet("font-size: 20px;")
-        pct.setMinimumWidth(58)
-        pct.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
-        row.addWidget(pct)
-        lay.addLayout(row)
-        status = QLabel("")
-        status.setObjectName("subLabel")
-        status.setWordWrap(True)
+        lay.addWidget(slider)
+        status = Label(DDC_HINT, "sub", wrap=True)
         lay.addWidget(status)
 
         did = d.get("id")
-        slider.valueChanged.connect(lambda v, p=pct, s=slider: p.setText(f"{v}%") if s.isSliderDown() else None)
-        slider.sliderReleased.connect(
-            lambda s=slider, st=status, i=did: self._ddc_brightness(i, s.value(), st))
+        slider.sliderReleased.connect(lambda s=slider, st=status, i=did: self._ddc_brightness(i, s.value(), st))
         return panel
 
     def _ddc_brightness(self, display_id, pct, status_label):
@@ -326,8 +335,10 @@ class DisplayPage(Page):
                 self.brightness_slider.setValue(pct)
                 self.brightness_slider.blockSignals(False)
                 self.brightness_label.setText(f"{pct}%")
+                self.curve.set_value(pct)
         else:
             self.brightness_label.setText("—")
+            self.curve.set_value(None)
             self.brightness_status.setText("No internal backlight device (internal panel off or not exposed).")
             self.brightness_slider.setEnabled(False)
 
@@ -354,9 +365,7 @@ class DisplayPage(Page):
             self._rows_sig = sig
             _clear(self.rows_box)
             if not connected:
-                lbl = QLabel("No connected outputs (Wayland session?)")
-                lbl.setObjectName("subLabel")
-                self.rows_box.addWidget(lbl)
+                self.rows_box.addWidget(Label("No connected outputs (Wayland session?)", "sub"))
             for o in connected:
                 self.rows_box.addLayout(self._output_row(o, cur_mode(o)))
 
@@ -368,6 +377,7 @@ class DisplayPage(Page):
             for n in names:
                 self.output_combo.addItem(n)
             self.output_combo.blockSignals(False)
+            self.output_combo.update()
             self._mode_sig = None
         self._fill_modes()
 
@@ -376,15 +386,14 @@ class DisplayPage(Page):
         self.mode_chip.setText(f"{m['mode']} @ {m['rate']:g} Hz" if m else "—")
         if not active:
             self.mode_status.setText("No active output.")
-        elif m:
+        elif m and not any(w.isRunning() for w in self._workers):
             self.mode_status.setText(f"{cur['name']}: {m['mode']} @ {m['rate']:g} Hz")
 
     def _output_row(self, o, m):
         row = QHBoxLayout()
-        row.setSpacing(8)
+        row.setSpacing(10)
         on = bool(o.get("enabled", True))
-        dot = QLabel("●")
-        dot.setStyleSheet(f"color: {OK if on else TEXT_FAINT};")
+        row.addWidget(StatusLight(GREEN if on else TEXT_FAINT))
         if on:
             text = f"{o['name']} · active"
             if m:
@@ -393,8 +402,5 @@ class DisplayPage(Page):
                 text += " · primary"
         else:
             text = f"{o['name']} · OFF"
-        lbl = QLabel(text)
-        lbl.setStyleSheet("font-weight: 700;" if on else "")
-        row.addWidget(dot)
-        row.addWidget(lbl, 1)
+        row.addWidget(Label(text, "strong" if on else "sub"), 1)
         return row

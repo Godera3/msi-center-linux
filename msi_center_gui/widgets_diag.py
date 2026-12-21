@@ -1,198 +1,293 @@
-"""MSI Center for Linux — Diagnostics widgets (PyQt6 6.4.2).
+"""Diagnostics widgets — Cockpit edition.
 
-Separate from widgets.py so the shared module doesn't keep growing.
-Visual layer only: every widget takes plain values and emits signals.
-
-HealthScoreGauge   segmented ring + grade label
-HorizontalBarChart animated, staggered bars, hover tooltip, clickable rows
-MetricRing         dual concentric ring (RAM + swap, or any two percentages)
-PulseDot           small dot with a looping pulse (last scan, failed units)
-Modal              in-window overlay: scrim, panel, copy/close, Esc to close
+HealthScoreGauge, MetricRing, HorizontalBarChart, DiagCard (collapsible), Modal
+with a painted LogView, and PulseDot (now a one-shot StatusLight: it flashes
+when its state changes and then rests — nothing loops forever).
 """
 
-import math
+from __future__ import annotations
 
-from PyQt6.QtCore import (
-    Qt, QTimer, QPropertyAnimation, QEasingCurve, QRectF, QPointF, QSize,
-    pyqtSignal, pyqtProperty,
-)
-from PyQt6.QtGui import (
-    QColor, QPainter, QPen, QBrush, QFont, QFontMetrics, QRadialGradient,
-)
-from PyQt6.QtWidgets import (
-    QApplication, QFrame, QGraphicsOpacityEffect, QHBoxLayout, QLabel,
-    QPlainTextEdit, QSizePolicy, QToolTip, QVBoxLayout, QWidget,
-)
+from PyQt6.QtCore import QPointF, QRectF, Qt, QTimer, pyqtSignal
+from PyQt6.QtGui import QBrush, QColor, QFontMetrics, QGuiApplication, QPainter, QPen, QRadialGradient
+from PyQt6.QtWidgets import QHBoxLayout, QSizePolicy, QToolTip, QVBoxLayout, QWidget
 
+from . import fx, theme
+from .icons import draw_icon
 from .theme import (
-    ACCENT, BORDER, BORDER_STRONG, PANEL_HOVER, TEXT, TEXT_DIM, TEXT_FAINT,
-    OK, WARN, BAD,
+    AMBER, BG_DEEP, CRIMSON_HI, GREEN, HAIR, HAIR_STRONG, INSET, RAISED, STEEL_DIM,
+    TEXT, TEXT_DIM, TEXT_FAINT, mix, qc,
 )
 from .widgets import (
-    _AnimatedValue, _draw_caption, make_button, qc, set_tracking, AL_C,
+    AL_C, AL_L, AL_R, Button, Card, Chip, Label, StatusLight, Tween, draw_text, rounded,
 )
 
-
-# ───────────────────────── helpers ─────────────────────────
-
-def score_color(score: float) -> str:
-    """Higher is better: green >= 75, amber >= 50, else red."""
-    if score >= 75:
-        return OK
-    if score >= 50:
-        return WARN
-    return BAD
+QWIDGETSIZE_MAX = 16777215
 
 
-def usage_color(pct: float) -> str:
-    """Lower is better: green < 70, amber < 85, else red."""
-    if pct >= 85:
-        return BAD
-    if pct >= 70:
-        return WARN
-    return OK
+# ═════════════════════════════ colour rules ═════════════════════════════
 
 
-def fmt_seconds(s: float) -> str:
-    return f"{s * 1000:.0f} ms" if s < 1.0 else f"{s:.2f} s"
+def score_color(score) -> str:
+    if score is None:
+        return TEXT_FAINT
+    return GREEN if score >= 75 else AMBER if score >= 50 else CRIMSON_HI
 
 
-# ───────────────────────── HealthScoreGauge ─────────────────────────
+def usage_color(pct) -> str:
+    if pct is None:
+        return TEXT_FAINT
+    return GREEN if pct < 70 else AMBER if pct < 85 else CRIMSON_HI
 
-class HealthScoreGauge(_AnimatedValue):
-    """Segmented ring (0..100). The grade word is always drawn, so the state
-    never depends on colour alone."""
 
-    SEGMENTS = 48
-    PEN = 12
+def _arc(p: QPainter, cx, cy, r, f0, f1):
+    a0, a1 = fx.arc_angle(f0), fx.arc_angle(f1)
+    p.drawArc(QRectF(cx - r, cy - r, 2 * r, 2 * r), int(round(a0 * 16)), int(round((a1 - a0) * 16)))
 
-    def __init__(self, caption: str = "Health score", parent=None):
-        super().__init__(parent, duration=900)
-        self.caption = caption
-        self.sub = ""
-        self.grade_text = ""
-        self.score = 0.0
-        self.setMinimumSize(170, 176)
+
+# ═════════════════════════════ PulseDot ═════════════════════════════
+
+
+class PulseDot(StatusLight):
+    """Status dot. Kept for API compatibility; flashes once on change."""
+
+    def __init__(self, color: str = TEXT_FAINT, parent=None):
+        super().__init__(color, parent)
+
+    def set_color(self, color: str):
+        self.set_state(color)
+
+
+# ═════════════════════════════ HealthScoreGauge ═════════════════════════════
+
+
+class HealthScoreGauge(QWidget):
+    """Big 270° score dial 0..100 with the letter grade under the numerals.
+    The arc sweeps from 0 to the score on first data, then tweens."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._score = None
+        self._grade = ""
+        self._sub = ""
+        self._v = Tween(self, 0.0, 900)
+        self._first = True
+        self.setMinimumSize(170, 150)
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
 
-    def set_score(self, score: float, grade: str = "", sub: str = ""):
-        self.score = float(score)
-        self.grade_text = grade
-        self.sub = sub
-        self._animate_to(self.score)
+    def set_score(self, score, grade: str = "", sub: str = ""):
+        self._grade = grade or ""
+        self._sub = sub or ""
+        if score is None:
+            self._score = None
+            self._v.to(0.0)
+        else:
+            self._score = float(score)
+            if self._first and self.isVisible():
+                self._v.jump(0.0)
+            self._first = False
+            self._v.to(self._score, 1100)
         self.update()
+
+    def showEvent(self, e):
+        super().showEvent(e)
+        if self._score is not None and self._v.value < 0.5:
+            self._v.to(self._score, 1100)
 
     def paintEvent(self, event):
         p = QPainter(self)
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
         w, h = self.width(), self.height()
-        side = max(80.0, min(w - 24.0, h - 48.0))
-        top = 6.0
-        pw = self.PEN
-        rect = QRectF(w / 2 - side / 2 + pw / 2 + 4, top + pw / 2 + 4,
-                      side - pw - 8, side - pw - 8)
-        c = rect.center()
-        col = QColor(score_color(self._display))
-        frac = max(0.0, min(1.0, self._display / 100.0))
+        cx, cy = w / 2.0, h / 2.0 + 4
+        R = max(40.0, min(w - 24.0, h - 20.0) / 2 - 8)
+        W = max(9.0, R * 0.14)
+        v = self._v.value
+        frac = fx.clamp(v / 100.0, 0, 1)
+        col = QColor(score_color(self._score if self._score is not None else None))
+        if self._score is not None:
+            col = QColor(score_color(v if v > 1 else self._score))
 
-        # soft glow behind the number
-        g = QRadialGradient(c, rect.width() * 0.5)
-        g.setColorAt(0.0, qc(col, 38))
+        g = QRadialGradient(QPointF(cx, cy), R * 1.25)
+        g.setColorAt(0.0, qc(col, 30))
         g.setColorAt(1.0, qc(col, 0))
         p.setPen(Qt.PenStyle.NoPen)
         p.setBrush(QBrush(g))
-        p.drawEllipse(c, rect.width() * 0.5, rect.width() * 0.5)
+        p.drawEllipse(QPointF(cx, cy), R * 1.25, R * 1.25)
 
-        n = self.SEGMENTS
-        step = 360.0 / n
-        span = step - 2.6
-        for i in range(n):
-            lit = (i + 0.5) / n <= frac
-            pen = QPen(col if lit else QColor(BORDER))
-            pen.setWidthF(pw)
-            pen.setCapStyle(Qt.PenCapStyle.FlatCap)
-            p.setPen(pen)
-            start = 90.0 - i * step - 1.3
-            p.drawArc(rect, int(start * 16), int(-span * 16))
+        trk = QPen(QColor(HAIR), W)
+        trk.setCapStyle(Qt.PenCapStyle.RoundCap)
+        p.setPen(trk)
+        _arc(p, cx, cy, R, 0.0, 1.0)
+        # grade bands behind the value: <50 / 50-75 / 75+
+        band = QPen(Qt.PenStyle.SolidLine)
+        band.setWidthF(2.4)
+        for f0, f1, c in ((0.0, 0.5, CRIMSON_HI), (0.5, 0.75, AMBER), (0.75, 1.0, GREEN)):
+            band.setColor(qc(c, 120))
+            p.setPen(band)
+            _arc(p, cx, cy, R + W / 2 + 5, f0, f1)
+        if self._score is not None and frac > 0.003:
+            gl = QPen(qc(col, 50), W + 9)
+            gl.setCapStyle(Qt.PenCapStyle.RoundCap)
+            p.setPen(gl)
+            _arc(p, cx, cy, R, 0.0, frac)
+            ar = QPen(col, W)
+            ar.setCapStyle(Qt.PenCapStyle.RoundCap)
+            p.setPen(ar)
+            _arc(p, cx, cy, R, 0.0, frac)
 
-        vf = QFont(self.font())
-        vf.setPixelSize(max(24, int(side * 0.26)))
-        vf.setWeight(QFont.Weight.ExtraBold)
-        p.setFont(vf)
-        p.setPen(QColor(TEXT))
-        p.drawText(QRectF(rect.left(), rect.top(), rect.width(), rect.height() * 0.78),
-                   AL_C, f"{self._display:.0f}")
-        if self.grade_text:
-            gf = QFont(self.font())
-            gf.setPixelSize(max(11, int(side * 0.085)))
-            gf.setWeight(QFont.Weight.Bold)
-            gf.setLetterSpacing(QFont.SpacingType.AbsoluteSpacing, 1.2)
-            p.setFont(gf)
-            p.setPen(col)
-            p.drawText(QRectF(rect.left(), c.y() + side * 0.10, rect.width(), 20),
-                       AL_C, self.grade_text.upper())
+        # ticks
+        r1 = R - W / 2 - 5
+        for f, major in fx.tick_specs(20, 5):
+            ang = fx.arc_angle(f)
+            r2 = r1 - (6 if major else 3)
+            lit = self._score is not None and f <= frac + 1e-6
+            tp = QPen(qc(col, 200) if lit else qc(TEXT_FAINT, 110), 1.6 if major else 1.1)
+            tp.setCapStyle(Qt.PenCapStyle.RoundCap)
+            p.setPen(tp)
+            ax, ay = fx.polar(cx, cy, r1, ang)
+            bx, by = fx.polar(cx, cy, r2, ang)
+            p.drawLine(QPointF(ax, ay), QPointF(bx, by))
 
-        _draw_caption(p, w, top + side + 2, self.caption, self.sub, self.font())
+        num = f"{v:.0f}" if self._score is not None else "—"
+        vf = theme.font("display", R * 0.70, theme.W_BOLD)
+        fm = QFontMetrics(vf)
+        draw_text(p, QRectF(cx - R, cy - R * 0.50, 2 * R, fm.height()), num, vf,
+                  TEXT if self._score is not None else TEXT_FAINT, AL_C)
+        if self._grade:
+            gf = theme.font("display", R * 0.30, theme.W_SEMI, 1.5)
+            draw_text(p, QRectF(cx - R, cy + R * 0.30, 2 * R, R * 0.4), f"GRADE {self._grade}", gf, col, AL_C)
+        lf = theme.font("mono", 10, theme.W_REG)
+        draw_text(p, QRectF(cx - R, cy + R * 0.82, 2 * R, 14), self._sub or "HEALTH SCORE", lf, TEXT_FAINT, AL_C)
 
 
-# ───────────────────────── HorizontalBarChart ─────────────────────────
+# ═════════════════════════════ MetricRing ═════════════════════════════
 
-class HorizontalBarChart(_AnimatedValue):
-    """Rows of (label, seconds). Bars sweep in with a stagger. Hover shows the
+
+class MetricRing(QWidget):
+    """Two concentric rings (outer = first value, inner = second), percentages,
+    coloured by usage (green < 70, amber < 85, crimson ≥ 85). Legend lines carry
+    the numbers, so colour is never the only signal."""
+
+    def __init__(self, caption: str = "", parent=None):
+        super().__init__(parent)
+        self._caption = caption
+        self._outer = Tween(self, 0.0, 600)
+        self._inner = Tween(self, 0.0, 600)
+        self._have_outer = False
+        self._have_inner = False
+        self._center = ""
+        self._legend = []
+        self.setMinimumSize(150, 170)
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
+
+    def set_values(self, outer_pct, inner_pct=None, outer_text="", inner_text="", center=""):
+        self._center = center
+        self._legend = [(outer_pct if outer_text else None, outer_text), (inner_pct, inner_text)]
+        self._have_outer = outer_pct is not None
+        self._have_inner = inner_pct is not None
+        self._outer.to(float(outer_pct or 0.0))
+        self._inner.to(float(inner_pct or 0.0))
+        self.update()
+
+    def _ring(self, p, rect, value, pen_w, col):
+        p.setPen(QPen(QColor(HAIR), pen_w))
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        p.drawEllipse(rect)
+        frac = fx.clamp(value / 100.0, 0.0, 1.0)
+        if frac > 0.004:
+            span = int(-frac * 360 * 16)
+            for wid, a in ((pen_w + 8, 44), (pen_w, 255)):
+                pen = QPen(qc(col, a), wid)
+                pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+                p.setPen(pen)
+                p.drawArc(rect, 90 * 16, span)
+
+    def paintEvent(self, event):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        w, h = self.width(), self.height()
+        side = max(80.0, min(w - 20.0, h - 56.0))
+        po, pi = 11.0, 9.0
+        outer = QRectF(w / 2 - side / 2 + po / 2 + 4, 4 + po / 2 + 4, side - po - 8, side - po - 8)
+        gap = po / 2 + pi / 2 + 5
+        inner = outer.adjusted(gap, gap, -gap, -gap)
+        ov, iv = self._outer.value, self._inner.value
+        self._ring(p, outer, ov, po, QColor(usage_color(ov if self._have_outer else None)))
+        if inner.width() > 24:
+            if self._have_inner or iv > 0.5:
+                self._ring(p, inner, iv, pi, QColor(usage_color(iv)))
+            else:
+                p.setPen(QPen(qc(HAIR, 120), pi))
+                p.setBrush(Qt.BrushStyle.NoBrush)
+                p.drawEllipse(inner)
+        tgt = inner if inner.width() > 24 else outer
+        nf = theme.font("display", max(16, side * 0.19), theme.W_BOLD)
+        draw_text(p, tgt, self._center or (f"{ov:.0f}%" if self._have_outer else "—"), nf,
+                  TEXT if self._have_outer else TEXT_FAINT, AL_C)
+
+        y = 4 + side + 4
+        cf = theme.font("body", 10, theme.W_BOLD, 1.4)
+        draw_text(p, QRectF(0, y, w, 15), self._caption.upper(), cf, TEXT_DIM, AL_C)
+        lf = theme.font("mono", 11, theme.W_REG)
+        fm = QFontMetrics(lf)
+        for k, (pct, text) in enumerate(self._legend):
+            if not text:
+                continue
+            col = QColor(usage_color(pct)) if pct is not None else QColor(TEXT_FAINT)
+            tw = min(fm.horizontalAdvance(text), w - 30)
+            x0 = (w - (tw + 14)) / 2
+            ly = y + 16 + k * 16
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(col)
+            p.drawEllipse(QPointF(x0 + 4, ly + 8), 3.5, 3.5)
+            draw_text(p, QRectF(x0 + 14, ly, tw + 4, 16),
+                      fm.elidedText(text, Qt.TextElideMode.ElideRight, int(w - 30)), lf, TEXT_DIM, AL_L)
+
+
+# ═════════════════════════════ HorizontalBarChart ═════════════════════════════
+
+
+class HorizontalBarChart(QWidget):
+    """Rows of (label, value). Bars grow in with a stagger; hover shows the
     exact value; clicking a row emits `row_clicked(label)`. Values are always
-    printed, so colour is never the only signal.
-
-    Colour: green < warn, amber < bad, red >= bad (defaults 1 s / 2 s)."""
+    printed. Neutral steel below `warn`, amber from `warn`, crimson from `bad`."""
 
     row_clicked = pyqtSignal(str)
-
     ROW_H = 28
-    BAR_H = 10
     VALUE_W = 74
 
     def __init__(self, warn: float = 1.0, bad: float = 2.0, parent=None):
-        super().__init__(parent, duration=800)
-        self.warn = warn
-        self.bad = bad
-        self.fmt = fmt_seconds
+        super().__init__(parent)
+        self.warn, self.bad = warn, bad
+        self.fmt = fx.fmt_seconds
         self.tip_fmt = lambda v: f"{v * 1000:.0f} ms ({v:.3f} s)"
         self.items = []
-        self.max_value = 1.0
+        self._grow = Tween(self, 0.0, 900)
         self._hover = -1
         self.setMouseTracking(True)
         self.setMinimumHeight(self.ROW_H + 8)
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Minimum)
 
-    def set_items(self, items, animate: bool = True):
-        """items: [(label, seconds)], assumed already sorted."""
-        self.items = [(str(l), float(v)) for l, v in items]
-        self.max_value = max([v for _l, v in self.items] + [0.001])
+    def set_items(self, items, animate=True):
+        """items: [(label, value)], already ranked by the caller."""
+        self.items = [(str(a), float(b)) for a, b in items]
         self._hover = -1
         self.setMinimumHeight(max(1, len(self.items)) * self.ROW_H + 8)
         self.updateGeometry()
-        if animate:
-            self._jump_to(0.0)
-            self._animate_to(1.0)
+        if animate and self.isVisible():
+            self._grow.jump(0.0)
+            self._grow.to(1.0)
         else:
-            self._jump_to(1.0)
+            self._grow.jump(1.0)
         self.update()
 
     def sizeHint(self):
+        from PyQt6.QtCore import QSize
         return QSize(320, max(1, len(self.items)) * self.ROW_H + 8)
 
-    def _color(self, v: float) -> QColor:
-        if v >= self.bad:
-            return QColor(BAD)
-        if v >= self.warn:
-            return QColor(WARN)
-        return QColor(OK)
+    def _color(self, v):
+        return CRIMSON_HI if v >= self.bad else AMBER if v >= self.warn else STEEL_DIM
 
-    def _label_width(self) -> int:
-        fm = QFontMetrics(self.font())
-        widest = max([fm.horizontalAdvance(l) for l, _v in self.items] + [60])
-        return int(min(widest + 6, self.width() * 0.40))
-
-    def _row_at(self, y: float) -> int:
+    def _row_at(self, y):
         i = int((y - 4) // self.ROW_H)
         return i if 0 <= i < len(self.items) else -1
 
@@ -200,270 +295,304 @@ class HorizontalBarChart(_AnimatedValue):
         i = self._row_at(e.position().y())
         if i != self._hover:
             self._hover = i
-            self.setCursor(Qt.CursorShape.PointingHandCursor if i >= 0
-                           else Qt.CursorShape.ArrowCursor)
+            self.setCursor(Qt.CursorShape.PointingHandCursor if i >= 0 else Qt.CursorShape.ArrowCursor)
+            if i >= 0:
+                QToolTip.showText(e.globalPosition().toPoint(),
+                                  f"{self.items[i][0]}\n{self.tip_fmt(self.items[i][1])}\nclick to copy", self)
+            else:
+                QToolTip.hideText()
             self.update()
-        if i >= 0:
-            label, v = self.items[i]
-            QToolTip.showText(e.globalPosition().toPoint(),
-                              f"{label}\n{self.tip_fmt(v)}", self)
-        else:
-            QToolTip.hideText()
-        super().mouseMoveEvent(e)
 
     def leaveEvent(self, e):
         self._hover = -1
-        self.unsetCursor()
         self.update()
-        super().leaveEvent(e)
 
     def mouseReleaseEvent(self, e):
-        if e.button() == Qt.MouseButton.LeftButton:
-            i = self._row_at(e.position().y())
-            if i >= 0:
-                self.row_clicked.emit(self.items[i][0])
-        super().mouseReleaseEvent(e)
-
-    def paintEvent(self, event):
-        p = QPainter(self)
-        p.setRenderHint(QPainter.RenderHint.Antialiasing)
-        w = self.width()
-        if not self.items:
-            p.setPen(QColor(TEXT_FAINT))
-            p.drawText(QRectF(0, 0, w, self.height()), AL_C, "no data")
-            return
-        lw = self._label_width()
-        bar_x = lw + 14.0
-        bar_w = max(20.0, w - bar_x - self.VALUE_W - 8)
-        n = len(self.items)
-        stagger = 0.4 / n
-        fm = QFontMetrics(self.font())
-        vf = QFont(self.font())
-        vf.setWeight(QFont.Weight.Bold)
-        for i, (label, v) in enumerate(self.items):
-            y = 4 + i * self.ROW_H
-            if i == self._hover:
-                p.setPen(Qt.PenStyle.NoPen)
-                p.setBrush(QColor(PANEL_HOVER))
-                p.drawRoundedRect(QRectF(0, y, w, self.ROW_H), 7, 7)
-            p.setFont(self.font())
-            p.setPen(QColor(TEXT if i == self._hover else TEXT_DIM))
-            p.drawText(QRectF(8, y, lw, self.ROW_H), Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft,
-                       fm.elidedText(label, Qt.TextElideMode.ElideRight, lw))
-            cy = y + self.ROW_H / 2
-            track = QRectF(bar_x, cy - self.BAR_H / 2, bar_w, self.BAR_H)
-            p.setPen(Qt.PenStyle.NoPen)
-            p.setBrush(QColor(BORDER))
-            p.drawRoundedRect(track, 5, 5)
-            local = max(0.0, min(1.0, (self._display - i * stagger) / 0.6))
-            if v > 0 and local > 0:
-                fw = max(4.0, bar_w * (v / self.max_value) * local)
-                col = self._color(v)
-                p.setBrush(qc(col, 55))
-                p.drawRoundedRect(QRectF(track.left() - 1, track.top() - 2, fw + 2, track.height() + 4), 6, 6)
-                p.setBrush(col)
-                p.drawRoundedRect(QRectF(track.left(), track.top(), fw, track.height()), 5, 5)
-            p.setFont(vf)
-            p.setPen(QColor(TEXT))
-            p.drawText(QRectF(w - self.VALUE_W - 6, y, self.VALUE_W, self.ROW_H),
-                       Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignRight,
-                       self.fmt(v))
-
-
-# ───────────────────────── MetricRing ─────────────────────────
-
-class MetricRing(_AnimatedValue):
-    """Two concentric rings (outer = first value, inner = second), percentages.
-    Colour: green < 70, amber < 85, red >= 85. Legend lines carry the numbers."""
-
-    PEN_OUT = 11
-    PEN_IN = 9
-
-    def __init__(self, caption: str = "", parent=None):
-        super().__init__(parent, duration=600)
-        self.caption = caption
-        self.center_text = ""
-        self.legend = []                 # [(pct_or_None, text)]
-        self._inner = 0.0
-        self._inner_target = 0.0
-        self._has_inner = False
-        self._anim_in = QPropertyAnimation(self, b"innerValue", self)
-        self._anim_in.setDuration(600)
-        self._anim_in.setEasingCurve(QEasingCurve.Type.OutCubic)
-        self.setMinimumSize(150, 170)
-        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
-
-    def _get_inner(self):
-        return self._inner
-
-    def _set_inner(self, v):
-        self._inner = float(v)
-        self.update()
-
-    innerValue = pyqtProperty(float, _get_inner, _set_inner)
-
-    def set_values(self, outer_pct, inner_pct=None, outer_text="", inner_text="", center=""):
-        self.center_text = center
-        self.legend = [(outer_pct, outer_text), (inner_pct, inner_text)]
-        self._animate_to(float(outer_pct or 0.0))
-        self._has_inner = inner_pct is not None
-        target = float(inner_pct or 0.0)
-        if abs(target - self._inner_target) > 0.01 or abs(target - self._inner) > 0.05:
-            self._inner_target = target
-            self._anim_in.stop()
-            self._anim_in.setStartValue(self._inner)
-            self._anim_in.setEndValue(target)
-            self._anim_in.start()
-        self.update()
-
-    def _ring(self, p, rect, value, pen_w, col):
-        track = QPen(QColor(BORDER))
-        track.setWidthF(pen_w)
-        p.setPen(track)
-        p.drawEllipse(rect)
-        frac = max(0.0, min(1.0, value / 100.0))
-        if frac > 0:
-            span = int(-frac * 360 * 16)
-            glow = QPen(qc(col, 40))
-            glow.setWidthF(pen_w + 8)
-            glow.setCapStyle(Qt.PenCapStyle.RoundCap)
-            p.setPen(glow)
-            p.drawArc(rect, 90 * 16, span)
-            arc = QPen(col)
-            arc.setWidthF(pen_w)
-            arc.setCapStyle(Qt.PenCapStyle.RoundCap)
-            p.setPen(arc)
-            p.drawArc(rect, 90 * 16, span)
-
-    def paintEvent(self, event):
-        p = QPainter(self)
-        p.setRenderHint(QPainter.RenderHint.Antialiasing)
-        w, h = self.width(), self.height()
-        side = max(80.0, min(w - 20.0, h - 50.0))
-        top = 4.0
-        po = self.PEN_OUT
-        outer = QRectF(w / 2 - side / 2 + po / 2 + 4, top + po / 2 + 4, side - po - 8, side - po - 8)
-        gap = po / 2 + self.PEN_IN / 2 + 5
-        inner = outer.adjusted(gap, gap, -gap, -gap)
-
-        self._ring(p, outer, self._display, po, QColor(usage_color(self._display)))
-        if inner.width() > 24:
-            if self._has_inner or self._inner > 0:
-                self._ring(p, inner, self._inner, self.PEN_IN, QColor(usage_color(self._inner)))
-            else:
-                t = QPen(qc(BORDER, 120))
-                t.setWidthF(self.PEN_IN)
-                p.setPen(t)
-                p.drawEllipse(inner)
-
-        vf = QFont(self.font())
-        vf.setPixelSize(max(16, int(side * 0.17)))
-        vf.setWeight(QFont.Weight.ExtraBold)
-        p.setFont(vf)
-        p.setPen(QColor(TEXT))
-        p.drawText(inner if inner.width() > 24 else outer, AL_C,
-                   self.center_text or f"{self._display:.0f}%")
-
-        # legend: one line per ring (dot + text), caption above
-        y = top + side + 2
-        cf = QFont(self.font())
-        cf.setPixelSize(11)
-        cf.setWeight(QFont.Weight.Bold)
-        cf.setLetterSpacing(QFont.SpacingType.AbsoluteSpacing, 1.3)
-        p.setFont(cf)
-        p.setPen(QColor(TEXT_DIM))
-        p.drawText(QRectF(0, y, w, 15), Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignVCenter,
-                   self.caption.upper())
-        lf = QFont(self.font())
-        lf.setPixelSize(12)
-        p.setFont(lf)
-        fm = QFontMetrics(lf)
-        for k, (pct, text) in enumerate(self.legend):
-            if not text:
-                continue
-            col = QColor(usage_color(pct)) if pct is not None else QColor(TEXT_FAINT)
-            tw = fm.horizontalAdvance(text)
-            x0 = (w - (tw + 14)) / 2
-            ly = y + 16 + k * 15
-            p.setPen(Qt.PenStyle.NoPen)
-            p.setBrush(col)
-            p.drawEllipse(QPointF(x0 + 4, ly + 7.5), 3.5, 3.5)
-            p.setPen(QColor(TEXT_DIM))
-            p.drawText(QRectF(x0 + 14, ly, tw + 4, 15), Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, text)
-
-
-# ───────────────────────── PulseDot ─────────────────────────
-
-class PulseDot(QWidget):
-    """Status dot with a slow expanding ring. Only animates while visible."""
-
-    def __init__(self, color: str = OK, period_ms: int = 2000, pulsing: bool = True, parent=None):
-        super().__init__(parent)
-        self._color = QColor(color)
-        self._phase = 0.0
-        self._pulsing = pulsing
-        self.setFixedSize(18, 18)
-        self._anim = QPropertyAnimation(self, b"phase", self)
-        self._anim.setDuration(period_ms)
-        self._anim.setStartValue(0.0)
-        self._anim.setEndValue(1.0)
-        self._anim.setLoopCount(-1)
-        self._anim.setEasingCurve(QEasingCurve.Type.OutQuad)
-
-    def _get_phase(self):
-        return self._phase
-
-    def _set_phase(self, v):
-        self._phase = float(v)
-        self.update()
-
-    phase = pyqtProperty(float, _get_phase, _set_phase)
-
-    def set_state(self, color: str, pulsing: bool = True):
-        self._color = QColor(color)
-        self._pulsing = pulsing
-        self._sync()
-        self.update()
-
-    def _sync(self):
-        run = self._pulsing and self.isVisible()
-        if run and self._anim.state() != QPropertyAnimation.State.Running:
-            self._anim.start()
-        elif not run:
-            self._anim.stop()
-            self._phase = 0.0
+        i = self._row_at(e.position().y())
+        if e.button() == Qt.MouseButton.LeftButton and i >= 0:
+            self.row_clicked.emit(self.items[i][0])
 
     def showEvent(self, e):
         super().showEvent(e)
-        self._sync()
-
-    def hideEvent(self, e):
-        super().hideEvent(e)
-        self._sync()
+        if self._grow.value < 0.01 and self.items:
+            self._grow.to(1.0)
 
     def paintEvent(self, event):
         p = QPainter(self)
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
-        c = QPointF(9, 9)
-        if self._pulsing:
+        if not self.items:
+            return
+        mx = max([v for _l, v in self.items] + [0.001])
+        lf = theme.font("mono", 11, theme.W_REG)
+        vf = theme.font("mono", 11, theme.W_BOLD)
+        fm = QFontMetrics(lf)
+        widest = max([fm.horizontalAdvance(l) for l, _v in self.items] + [60])
+        lab_w = int(min(widest + 6, self.width() * 0.40))
+        track_x = lab_w + 10
+        track_w = max(20.0, self.width() - track_x - self.VALUE_W - 8)
+        n = len(self.items)
+        for i, (label, val) in enumerate(self.items):
+            y = 4 + i * self.ROW_H
+            k = fx.out_cubic(fx.clamp((self._grow.value * (n + 2) - i) / 3.0, 0, 1))
+            col = QColor(self._color(val))
+            hov = i == self._hover
+            draw_text(p, QRectF(0, y, lab_w, self.ROW_H),
+                      fm.elidedText(label, Qt.TextElideMode.ElideMiddle, lab_w), lf, TEXT if hov else TEXT_DIM, AL_L)
+            tr = QRectF(track_x, y + (self.ROW_H - 10) / 2, track_w, 10)
             p.setPen(Qt.PenStyle.NoPen)
-            p.setBrush(qc(self._color, int(110 * (1.0 - self._phase))))
-            r = 4 + 5 * self._phase
-            p.drawEllipse(c, r, r)
-        p.setPen(Qt.PenStyle.NoPen)
-        p.setBrush(self._color)
-        p.drawEllipse(c, 4, 4)
+            p.setBrush(QColor(INSET))
+            p.drawRoundedRect(tr, 3, 3)
+            bar = QRectF(tr.left(), tr.top(), max(2.0, tr.width() * (val / mx) * k), tr.height())
+            if val >= self.warn or hov:
+                p.setBrush(qc(col, 56))
+                p.drawRoundedRect(bar.adjusted(-2, -2, 2, 2), 4, 4)
+            p.setBrush(col)
+            p.drawRoundedRect(bar, 3, 3)
+            draw_text(p, QRectF(self.width() - self.VALUE_W, y, self.VALUE_W, self.ROW_H), self.fmt(val), vf,
+                      TEXT if (hov or val >= self.warn) else TEXT_DIM, AL_R)
 
 
-# ───────────────────────── Modal ─────────────────────────
+# ═════════════════════════════ DiagCard ═════════════════════════════
+
+
+class _DiagHeader(QWidget):
+    clicked = pyqtSignal()
+
+    def __init__(self, title: str, parent=None):
+        super().__init__(parent)
+        self._open = Tween(self, 0.0, 200)
+        self._hover = Tween(self, 0.0, 150)
+        lay = QHBoxLayout(self)
+        lay.setContentsMargins(24, 0, 0, 0)
+        lay.setSpacing(10)
+        self.title = Label(title, "caption")
+        self.title.setContentsMargins(10, 0, 0, 0)     # room for the card's title tick
+        self.chip = Chip("", "neutral")
+        self.chip.hide()
+        lay.addWidget(self.title)
+        lay.addStretch(1)
+        lay.addWidget(self.chip)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setFixedHeight(32)
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+
+    def set_open(self, on: bool, animate=True):
+        if animate and self.isVisible():
+            self._open.to(1.0 if on else 0.0)
+        else:
+            self._open.jump(1.0 if on else 0.0)
+
+    def enterEvent(self, e):
+        self._hover.to(1.0)
+
+    def leaveEvent(self, e):
+        self._hover.to(0.0)
+
+    def mousePressEvent(self, e):
+        if e.button() == Qt.MouseButton.LeftButton:
+            self.clicked.emit()
+
+    def keyPressEvent(self, e):
+        if e.key() in (Qt.Key.Key_Space, Qt.Key.Key_Return, Qt.Key.Key_Enter):
+            self.clicked.emit()
+        else:
+            super().keyPressEvent(e)
+
+    def paintEvent(self, event):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        c = mix(TEXT_DIM, TEXT, self._hover.value)
+        p.save()
+        p.translate(12, self.height() / 2)
+        p.rotate(90 * self._open.value)
+        draw_icon(p, "chevron_right", QRectF(-8, -8, 16, 16), c, 1.8)
+        p.restore()
+        if self.hasFocus():
+            p.setPen(QPen(qc(CRIMSON_HI, 150), 1.2))
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            p.drawRoundedRect(QRectF(self.rect()).adjusted(1, 1, -1, -1), 6, 6)
+
+
+class DiagCard(Card):
+    """Collapsible diagnostic card: tick-marked caption header with a summary
+    chip and a turning chevron; the body slides open (height tween)."""
+
+    toggled = pyqtSignal(bool)
+
+    def __init__(self, title: str, expanded: bool = True, parent=None):
+        super().__init__("", parent, pad=(16, 8, 16, 12))
+        self._head = None
+        self.head = _DiagHeader(title)
+        self.head.clicked.connect(lambda: self.set_expanded(not self._expanded))
+        self.title_label = self.head.title
+        self.summary = self.head.chip
+        self._layout.addWidget(self.head)
+        self._body = QWidget()
+        self._body_lay = QVBoxLayout(self._body)
+        self._body_lay.setContentsMargins(0, 4, 0, 0)
+        self._body_lay.setSpacing(8)
+        self._layout.addWidget(self._body)
+        self._k = Tween(self, 1.0 if expanded else 0.0, 240, on_change=self._apply)
+        self._expanded = expanded
+        self.head.set_open(expanded, False)
+        self._body.setVisible(expanded)
+
+    def body(self) -> QVBoxLayout:          # body of the *collapsible* part
+        return self._body_lay
+
+    def insert_header_widget(self, w: QWidget, index: int = 1):
+        self.head.layout().insertWidget(index, w)
+
+    def set_summary(self, text: str, kind: str = "neutral"):
+        self.summary.set(text, kind)
+        self.summary.setVisible(bool(text))
+        self.set_glow({"bad": CRIMSON_HI, "warn": AMBER}.get(kind), 0.55)
+
+    def is_expanded(self) -> bool:
+        return self._expanded
+
+    def set_expanded(self, on: bool, animate: bool = True):
+        if on == self._expanded:
+            return
+        self._expanded = on
+        self.head.set_open(on, animate)
+        if on:
+            self._body.setVisible(True)
+        if animate and self.isVisible():
+            self._k.to(1.0 if on else 0.0)
+        else:
+            self._k.jump(1.0 if on else 0.0)
+        self._apply()
+        self.toggled.emit(on)
+
+    def _apply(self):
+        k = self._k.value
+        if k >= 0.999:
+            self._body.setMaximumHeight(QWIDGETSIZE_MAX)
+            self._body.setVisible(self._expanded)
+        elif k <= 0.001 and not self._expanded:
+            self._body.setVisible(False)
+        else:
+            self._body.setVisible(True)
+            self._body.setMaximumHeight(int(self._body.sizeHint().height() * k))
+        self.update()
+
+
+# ═════════════════════════════ LogView + Modal ═════════════════════════════
+
+
+class LogView(QWidget):
+    """Painted monospace log viewer: wheel / drag-thumb scrolling, severity
+    tinting for journal priorities, no stock text widget."""
+
+    LINE_H = 17
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._lines = []
+        self._off = 0.0
+        self._drag = None
+        self.setMinimumSize(420, 220)
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+
+    def set_text(self, text: str):
+        self._lines = text.splitlines() or [""]
+        self._off = max(0.0, self._max_off())   # journal: newest at the bottom
+        self.update()
+
+    def text(self) -> str:
+        return "\n".join(self._lines)
+
+    def _max_off(self):
+        return max(0.0, len(self._lines) * self.LINE_H + 16 - self.height())
+
+    def wheelEvent(self, e):
+        self._off = fx.clamp(self._off - e.angleDelta().y() / 120.0 * self.LINE_H * 3, 0, self._max_off())
+        self.update()
+
+    def keyPressEvent(self, e):
+        page = self.height() - 2 * self.LINE_H
+        d = {Qt.Key.Key_Down: self.LINE_H, Qt.Key.Key_Up: -self.LINE_H, Qt.Key.Key_PageDown: page,
+             Qt.Key.Key_PageUp: -page}.get(e.key())
+        if e.key() == Qt.Key.Key_Home:
+            self._off = 0.0
+        elif e.key() == Qt.Key.Key_End:
+            self._off = self._max_off()
+        elif d is not None:
+            self._off = fx.clamp(self._off + d, 0, self._max_off())
+        else:
+            return super().keyPressEvent(e)
+        self.update()
+
+    def _thumb(self):
+        mo = self._max_off()
+        if mo <= 0:
+            return None
+        h = self.height() - 8
+        th = max(28.0, h * self.height() / (self.height() + mo))
+        y = 4 + (h - th) * (self._off / mo)
+        return QRectF(self.width() - 9, y, 5, th)
+
+    def mousePressEvent(self, e):
+        t = self._thumb()
+        if t is not None and t.adjusted(-6, 0, 6, 0).contains(e.position()):
+            self._drag = (e.position().y(), self._off)
+
+    def mouseMoveEvent(self, e):
+        if self._drag is not None:
+            h = self.height() - 8
+            mo = self._max_off()
+            th = max(28.0, h * self.height() / (self.height() + mo))
+            dy = e.position().y() - self._drag[0]
+            self._off = fx.clamp(self._drag[1] + dy / max(1.0, h - th) * mo, 0, mo)
+            self.update()
+
+    def mouseReleaseEvent(self, e):
+        self._drag = None
+
+    def resizeEvent(self, e):
+        super().resizeEvent(e)
+        self._off = fx.clamp(self._off, 0, self._max_off())
+
+    @staticmethod
+    def _tint(line: str) -> str:
+        low = line.lower()
+        if any(k in low for k in ("error", "failed", "fatal", "panic", "critical")):
+            return CRIMSON_HI
+        if any(k in low for k in ("warn", "timeout", "denied")):
+            return AMBER
+        return TEXT_DIM
+
+    def paintEvent(self, event):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        p.setPen(QPen(QColor(HAIR), 1))
+        p.setBrush(QColor(BG_DEEP))
+        p.drawRoundedRect(QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5), 8, 8)
+        f = theme.font("mono", 11.5, theme.W_REG)
+        p.setFont(f)
+        p.setClipRect(QRectF(self.rect()).adjusted(1, 1, -1, -1))
+        first = int(self._off // self.LINE_H)
+        y = 8 - (self._off - first * self.LINE_H)
+        i = first
+        while i < len(self._lines) and y < self.height():
+            line = self._lines[i]
+            p.setPen(QColor(self._tint(line)))
+            p.drawText(QRectF(12, y, self.width() - 28, self.LINE_H), AL_L, line)
+            y += self.LINE_H
+            i += 1
+        t = self._thumb()
+        if t is not None:
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(qc(STEEL_DIM, 150))
+            p.drawRoundedRect(t, 2.5, 2.5)
+
 
 class Modal(QWidget):
-    """Overlay inside `host` (usually a Page): dim scrim + centred card.
-    Click the scrim or press Esc to close. `output` is a read-only monospace
-    view; `body()` returns the panel layout if you need extra widgets.
-
-    No blur: QGraphicsBlurEffect on the page would re-render every animated
-    gauge through an offscreen buffer on each frame."""
+    """In-window overlay: scrim, panel with a painted log view, Copy / Close.
+    Reusable — `show_modal(text, title)` fades it in, Esc / scrim click / Close
+    fades it out. Parented to the host page's window so it covers everything."""
 
     closed = pyqtSignal()
     copied = pyqtSignal()
@@ -471,91 +600,78 @@ class Modal(QWidget):
     def __init__(self, host: QWidget, title: str = ""):
         super().__init__(host)
         self._host = host
-        self._closing = False
-        self._anim = None
+        self._fade = Tween(self, 0.0, 200, on_change=self._on_fade)
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
-        host.installEventFilter(self)
-
-        lay = QVBoxLayout(self)
-        lay.setContentsMargins(0, 0, 0, 0)
-        self.panel = QFrame()
-        self.panel.setObjectName("card")
-        pl = QVBoxLayout(self.panel)
-        pl.setContentsMargins(18, 16, 18, 16)
-        pl.setSpacing(10)
-        self._panel_layout = pl
-
+        self._panel = Card("", self, hero=True, pad=(22, 18, 22, 18))
+        lay = self._panel.body()
         head = QHBoxLayout()
-        self.title_label = QLabel(title.upper())
-        self.title_label.setObjectName("cardTitle")
-        set_tracking(self.title_label, 1.5)
-        head.addWidget(self.title_label)
-        head.addStretch(1)
-        self.status_label = QLabel("")
-        self.status_label.setObjectName("subLabel")
-        head.addWidget(self.status_label)
-        pl.addLayout(head)
-
-        self.output = QPlainTextEdit()
-        self.output.setReadOnly(True)
-        pl.addWidget(self.output, 1)
-
-        foot = QHBoxLayout()
-        foot.addStretch(1)
-        self.copy_btn = make_button("Copy")
+        self._title = Label(title, "heading")
+        head.addWidget(self._title, 1)
+        self.copy_btn = Button("Copy", "ghost")
         self.copy_btn.clicked.connect(self._copy)
-        self.close_btn = make_button("Close")
+        self.close_btn = Button("Close", "quiet", "close")
         self.close_btn.clicked.connect(self.close_modal)
-        foot.addWidget(self.copy_btn)
-        foot.addWidget(self.close_btn)
-        pl.addLayout(foot)
-
-        lay.addStretch(1)
-        lay.addWidget(self.panel, 0, Qt.AlignmentFlag.AlignHCenter)
-        lay.addStretch(1)
-
-        self._status_timer = QTimer(self)
-        self._status_timer.setSingleShot(True)
-        self._status_timer.timeout.connect(lambda: self.status_label.setText(""))
+        head.addWidget(self.copy_btn)
+        head.addWidget(self.close_btn)
+        lay.addLayout(head)
+        self.view = LogView()
+        lay.addWidget(self.view, 1)
+        host.installEventFilter(self)
         self.hide()
 
-    # ── content ──
     def body(self) -> QVBoxLayout:
-        return self._panel_layout
+        return self._panel.body()
 
     def set_title(self, title: str):
-        self.title_label.setText(title.upper())
+        self._title.setText(title)
 
     def set_text(self, text: str):
-        self.output.setPlainText(text)
+        self.view.set_text(text)
 
     def _copy(self):
-        QApplication.clipboard().setText(self.output.toPlainText())
-        self.status_label.setText("Copied to clipboard")
-        self._status_timer.start(2000)
+        copy_to_clipboard(self.view.text())
         self.copied.emit()
-
-    # ── layout / events ──
-    def _relayout(self):
-        r = self._host.rect()
-        self.setGeometry(r)
-        self.panel.setFixedSize(max(300, min(760, r.width() - 80)),
-                                max(240, min(520, r.height() - 80)))
 
     def eventFilter(self, obj, ev):
         if obj is self._host and ev.type() == ev.Type.Resize and self.isVisible():
             self._relayout()
-        return super().eventFilter(obj, ev)
+        return False
 
-    def paintEvent(self, event):
-        p = QPainter(self)
-        p.fillRect(self.rect(), qc("#000000", 165))
+    def _relayout(self):
+        self.setGeometry(self._host.rect())
+        w = int(min(self.width() - 80, 880))
+        h = int(min(self.height() - 80, 560))
+        off = int((1.0 - fx.out_cubic(self._fade.value)) * 12)
+        self._panel.setGeometry((self.width() - w) // 2, (self.height() - h) // 2 + off, w, h)
 
-    def mousePressEvent(self, e):
-        if not self.panel.geometry().contains(e.position().toPoint()):
-            self.close_modal()
-        else:
-            super().mousePressEvent(e)
+    def _on_fade(self):
+        if self.isVisible():
+            self._relayout()
+        self.update()
+        if self._fade.value <= 0.001 and self._fade.target <= 0.001:
+            self.hide()
+
+    def show_modal(self, text: str = None, title: str = None):
+        if title is not None:
+            self.set_title(title)
+        if text is not None:
+            self.set_text(text)
+        self.setGeometry(self._host.rect())
+        self.raise_()
+        self.show()
+        self._relayout()
+        self.setFocus()
+        self._fade.to(1.0)
+
+    def close_modal(self):
+        if self.isVisible():
+            self._fade.to(0.0, 160)
+            QTimer.singleShot(180, self._finish)
+
+    def _finish(self):
+        if self._fade.target <= 0.001:
+            self.hide()
+            self.closed.emit()
 
     def keyPressEvent(self, e):
         if e.key() == Qt.Key.Key_Escape:
@@ -563,51 +679,136 @@ class Modal(QWidget):
         else:
             super().keyPressEvent(e)
 
-    # ── show / hide with a short fade ──
-    def _fade(self, start: float, end: float, on_done=None):
-        if self._anim is not None:
-            self._anim.stop()
-        fx = QGraphicsOpacityEffect(self)
-        fx.setOpacity(start)
-        self.setGraphicsEffect(fx)
-        anim = QPropertyAnimation(fx, b"opacity", self)
-        anim.setDuration(160)
-        anim.setStartValue(start)
-        anim.setEndValue(end)
-        anim.setEasingCurve(QEasingCurve.Type.OutCubic)
+    def mousePressEvent(self, e):
+        if not self._panel.geometry().contains(e.position().toPoint()):
+            self.close_modal()
 
-        def _finished():
-            if self._anim is anim:
-                self.setGraphicsEffect(None)   # drop the offscreen buffer
-                self._anim = None
-            anim.deleteLater()
-            if on_done:
-                on_done()
+    def paintEvent(self, event):
+        p = QPainter(self)
+        p.fillRect(self.rect(), qc("#04060a", int(190 * self._fade.value)))
 
-        anim.finished.connect(_finished)
-        self._anim = anim
-        anim.start()
 
-    def show_modal(self, text: str = None, title: str = None):
-        if title is not None:
-            self.set_title(title)
-        if text is not None:
-            self.set_text(text)
-        self._closing = False
-        self._relayout()
-        self.raise_()
-        self.show()
-        self.setFocus()
-        self._fade(0.0, 1.0)
+def copy_to_clipboard(text: str):
+    cb = QGuiApplication.clipboard()
+    if cb is not None:
+        cb.setText(text)
 
-    def close_modal(self):
-        if self._closing or not self.isVisible():
+
+# ═════════════════════════════ MiniBars + ScanLine ═════════════════════════════
+
+
+class MiniBars(QWidget):
+    """Tiny per-boot bar history: one bar per boot, the latest highlighted,
+    a dotted line at the mean. Hover shows the value."""
+
+    def __init__(self, unit: str = " s", parent=None):
+        super().__init__(parent)
+        self._vals = []
+        self._unit = unit
+        self._hover = -1
+        self._grow = Tween(self, 0.0, 700)
+        self.setMouseTracking(True)
+        self.setMinimumHeight(64)
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+
+    def set_values(self, vals):
+        self._vals = [float(v) for v in vals]
+        self._grow.jump(0.0)
+        self._grow.to(1.0)
+        self.update()
+
+    def _geom(self):
+        n = max(1, len(self._vals))
+        gap = 6.0
+        bw = max(6.0, (self.width() - gap * (n - 1)) / n)
+        return n, gap, bw
+
+    def mouseMoveEvent(self, e):
+        n, gap, bw = self._geom()
+        i = int(e.position().x() // (bw + gap))
+        i = i if 0 <= i < len(self._vals) else -1
+        if i != self._hover:
+            self._hover = i
+            if i >= 0:
+                QToolTip.showText(e.globalPosition().toPoint(), f"boot {i + 1 - len(self._vals)}: "
+                                  f"{self._vals[i]:.1f}{self._unit}".replace("boot 0:", "latest:"), self)
+            self.update()
+
+    def leaveEvent(self, e):
+        self._hover = -1
+        self.update()
+
+    def paintEvent(self, event):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        if not self._vals:
             return
-        self._closing = True
+        n, gap, bw = self._geom()
+        mx = max(self._vals) * 1.08
+        top, bot = 4.0, self.height() - 4.0
+        avg = sum(self._vals) / len(self._vals)
+        k = fx.out_cubic(self._grow.value)
+        p.setPen(Qt.PenStyle.NoPen)
+        for i, v in enumerate(self._vals):
+            h = (bot - top) * (v / mx) * k
+            x = i * (bw + gap)
+            last = i == n - 1
+            col = QColor(TEXT if (last or i == self._hover) else HAIR_STRONG)
+            if last:
+                p.setBrush(qc(col, 40))
+                p.drawRoundedRect(QRectF(x - 2, bot - h - 2, bw + 4, h + 4), 4, 4)
+            p.setBrush(col)
+            p.drawRoundedRect(QRectF(x, bot - h, bw, h), 3, 3)
+        ay = bot - (bot - top) * (avg / mx)
+        p.setPen(QPen(qc(STEEL_DIM, 150), 1.0, Qt.PenStyle.DotLine))
+        p.drawLine(QPointF(0, ay), QPointF(self.width(), ay))
 
-        def _hide():
-            self.hide()
-            self._closing = False
-            self.closed.emit()
 
-        self._fade(1.0, 0.0, _hide)
+class ScanLine(QWidget):
+    """2 px hairline under the page header. While a scan runs, a lit segment
+    travels along it (bounded busy state: it only ticks while active)."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._on = False
+        self._x = 0.0
+        self._k = Tween(self, 0.0, 200)
+        self.setFixedHeight(2)
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+
+    def set_active(self, on: bool):
+        from .widgets import FrameClock
+        if on == self._on:
+            return
+        self._on = on
+        self._k.to(1.0 if on else 0.0)
+        clock = FrameClock.instance()
+        if on:
+            clock.subscribe(self._frame)
+        else:
+            clock.unsubscribe(self._frame)
+        self.update()
+
+    def _frame(self, dt):
+        self._x = (self._x + dt * 0.55) % 1.0
+        self.update()
+
+    def hideEvent(self, e):
+        super().hideEvent(e)
+        if self._on:
+            self.set_active(False)
+
+    def paintEvent(self, event):
+        p = QPainter(self)
+        w = self.width()
+        p.fillRect(self.rect(), qc(HAIR, 200))
+        k = self._k.value
+        if k > 0.01:
+            seg = max(80.0, w * 0.22)
+            x0 = -seg + (w + seg) * self._x
+            from PyQt6.QtGui import QLinearGradient
+            g = QLinearGradient(x0, 0, x0 + seg, 0)
+            g.setColorAt(0.0, qc(CRIMSON_HI, 0))
+            g.setColorAt(0.7, qc(CRIMSON_HI, int(255 * k)))
+            g.setColorAt(1.0, qc(CRIMSON_HI, 0))
+            p.fillRect(self.rect(), QBrush(g))
