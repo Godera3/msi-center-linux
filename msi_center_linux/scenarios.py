@@ -215,14 +215,16 @@ class ScenarioManager:
         return {"ok": False, "steps": {}, "error": "no active scenario"}
 
     def detect_current_scenario(self) -> Optional[str]:
+        # super_battery is firmware-controlled and cannot be reliably set by
+        # software on this hardware, so it's excluded from scenario detection.
+        # The scenario apply still attempts to write it (harmless if overridden),
+        # but detection matches on shift_mode, fan_mode, and cooler_boost only.
         current_shift = self.ec.shift_mode
         current_fan = self.ec.fan_mode
         current_cooler = self.ec.cooler_boost
-        current_super = self.ec.super_battery
         for key, sc in self._scenarios.items():
             if (sc.shift_mode == current_shift and sc.fan_mode == current_fan
-                    and sc.cooler_boost == current_cooler
-                    and sc.super_battery == current_super):
+                    and sc.cooler_boost == current_cooler):
                 return key
         return None
 
