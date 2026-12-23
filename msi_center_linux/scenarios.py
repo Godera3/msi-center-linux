@@ -216,9 +216,12 @@ class ScenarioManager:
 
     def detect_current_scenario(self) -> Optional[str]:
         # super_battery is firmware-controlled and cannot be reliably set by
-        # software on this hardware, so it's excluded from scenario detection.
-        # The scenario apply still attempts to write it (harmless if overridden),
-        # but detection matches on shift_mode, fan_mode, and cooler_boost only.
+        # software on this hardware, so it's excluded from scenario detection
+        # entirely. Detection matches on shift_mode, fan_mode, and cooler_boost
+        # only. When multiple scenarios share those settings (e.g., Silent and
+        # Super Battery both use eco/silent/off), the first one in iteration
+        # order wins — this is intentional to avoid false "manual override"
+        # warnings when the firmware overrides the super_battery write.
         current_shift = self.ec.shift_mode
         current_fan = self.ec.fan_mode
         current_cooler = self.ec.cooler_boost
