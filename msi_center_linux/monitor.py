@@ -52,7 +52,7 @@ class GPUMetrics:
     power_limit: float        # Watts
     clock_graphics: int       # MHz
     clock_memory: int         # MHz
-    fan_speed: int            # Percent
+    fan_speed: Optional[int]  # Percent — None when the GPU reports no fan sensor
 
 
 @dataclass
@@ -152,6 +152,15 @@ class HardwareMonitor:
             vals = result.stdout.strip().split(", ")
             def parse_val(v, default, conv):
                 return conv(v) if v not in ("N/A", "[N/A]") else default
+            # nvidia-smi answers fan.speed with "[N/A]" on laptops with no
+            # controllable fan readout. parse_val's default-0 contract suits
+            # temperature/power, but a 0 here would paint a fake "0%" dial —
+            # surface it as None so the dashboard shows "no sensor" instead.
+            fan_raw = vals[8].replace("%", "").strip()
+            try:
+                fan_speed = None if fan_raw in ("N/A", "[N/A]", "") else int(fan_raw)
+            except ValueError:
+                fan_speed = None
             metrics = GPUMetrics(
                 temperature=parse_val(vals[0], 0, int),
                 utilization=parse_val(vals[1], 0, int),
@@ -161,7 +170,7 @@ class HardwareMonitor:
                 power_limit=parse_val(vals[5], 0.0, float),
                 clock_graphics=parse_val(vals[6], 0, int),
                 clock_memory=parse_val(vals[7], 0, int),
-                fan_speed=parse_val(vals[8].replace("%", ""), 0, int),
+                fan_speed=fan_speed,
             )
             self._gpu_cache = (time.time(), metrics)
             return metrics
