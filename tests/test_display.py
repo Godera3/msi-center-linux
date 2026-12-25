@@ -45,6 +45,33 @@ def test_brightness_scaling(tmp_path):
     assert dc.set_brightness_percent(0) == 1
 
 
+def test_set_brightness_falls_back_to_pkexec_on_any_oserror(tmp_path, monkeypatch):
+    # intel_backlight is root-owned, so PermissionError is the common case —
+    # but EIO / read-only FS must reach the whitelisted helper too, not die.
+    import msi_center_linux.display as display_module
+    from pathlib import Path as _Path
+
+    bl = tmp_path / "intel_backlight"
+    bl.mkdir()
+    (bl / "max_brightness").write_text("100")
+    (bl / "brightness").write_text("50")
+    dc = DisplayController(backlight=bl)
+
+    calls = []
+    monkeypatch.setattr(display_module, "pkexec_write",
+                        lambda path, value: calls.append((str(path), value)))
+    real_write = _Path.write_text
+
+    def fail_eio(self, *args, **kwargs):
+        if str(self).endswith("brightness"):
+            raise OSError(5, "Input/output error")
+        return real_write(self, *args, **kwargs)
+
+    monkeypatch.setattr(_Path, "write_text", fail_eio)
+    dc.set_brightness_percent(80)
+    assert calls == [(str(bl / "brightness"), "80")]
+
+
 def test_status_shape(tmp_path):
     bl = tmp_path / "intel_backlight"
     bl.mkdir()

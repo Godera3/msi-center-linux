@@ -119,7 +119,10 @@ class DisplayController:
         raw = max(1, round(percent / 100 * self.max_brightness))
         try:
             (self.backlight / "brightness").write_text(str(raw))
-        except PermissionError:
+        except OSError:
+            # The direct write fails for more reasons than permissions
+            # (EIO, read-only FS, busy device). Any of them should fall back
+            # to the whitelisted pkexec helper, not propagate to the caller.
             pkexec_write(self.backlight / "brightness", str(raw))
         return self.brightness_percent
 
