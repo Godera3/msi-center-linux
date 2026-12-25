@@ -48,7 +48,7 @@ def test_hot_enables_cooler_boost():
 
 
 def test_hysteresis_holds_boost_above_exit_threshold():
-    gov, ec = governor_at(80)  # above boost_off (78), below boost_on (85)
+    gov, ec = governor_at(80)  # above boost_off (72), below boost_on (85)
     ec.cooler_boost = True     # currently boosting
     ec.fan_mode = FanMode.ADVANCED
     s = gov.apply_once()
@@ -57,12 +57,111 @@ def test_hysteresis_holds_boost_above_exit_threshold():
 
 
 def test_drop_below_boost_exit_leaves_boost():
-    gov, ec = governor_at(70)
+    # confirm_n=1: the plain exit path with no multi-sample confirmation.
+    gov, ec = governor_at(70, policy={"cooler_boost_confirm_n": 1})
     ec.cooler_boost = True
     ec.fan_mode = FanMode.ADVANCED
     s = gov.apply_once()
     assert ec.cooler_boost is False
     assert s["target"] == "advanced"  # 70 >= advanced_off(68)
+
+
+class FakeClock:
+    """Controllable monotonic clock so dwell/confirm/cooldown timelines can
+    be tested without sleeping."""
+
+    def __init__(self, start=1000.0):
+        self.t = start
+
+    def __call__(self):
+        return self.t
+
+
+def test_boost_dwell_holds_boost_despite_cold_samples():
+    clock = FakeClock()
+    gov, ec = governor_at(90, clock=clock)
+    gov.apply_once()                       # t=1000: 90 >= 85 -> boost on
+    assert ec.cooler_boost is True
+    ec._temp = 60                          # fans crash the temp below exit
+    clock.t += 10                          # 10 s later — dwell (60 s) active
+    s = gov.apply_once()
+    assert ec.cooler_boost is True, "boost dropped inside dwell"
+    assert s["target"] == "boost"
+
+
+def test_boost_exit_needs_consecutive_cold_samples():
+    clock = FakeClock()
+    gov, ec = governor_at(90, clock=clock, policy={
+        "cooler_boost_dwell_s": 0,         # dwell inert; test confirmation only
+        "cooler_boost_confirm_n": 3,
+    })
+    gov.apply_once()                       # t=1000: boost on
+    ec._temp = 70                          # < boost_off(72)
+    clock.t += 5
+    gov.apply_once()                       # below_count=1
+    assert ec.cooler_boost is True
+    clock.t += 5
+    ec._temp = 80                          # hot sample must reset the count
+    gov.apply_once()
+    assert ec.cooler_boost is True
+    ec._temp = 70                          # back to cold for the confirmation run
+    clock.t += 5
+    gov.apply_once()                       # 1
+    assert ec.cooler_boost is True
+    clock.t += 5
+    gov.apply_once()                       # 2
+    assert ec.cooler_boost is True
+    clock.t += 5
+    gov.apply_once()                       # 3 consecutive -> confirmed off
+    assert ec.cooler_boost is False
+
+
+def test_cooldown_blocks_reengage_after_disengage():
+    clock = FakeClock()
+    gov, ec = governor_at(90, clock=clock, policy={
+        "cooler_boost_dwell_s": 0,
+        "cooler_boost_confirm_n": 1,
+        "cooler_boost_cooldown_s": 30,
+    })
+    gov.apply_once()                       # t=1000: boost on
+    ec._temp = 70
+    clock.t += 5
+    gov.apply_once()                       # confirmed off, _boost_off_at=1005
+    assert ec.cooler_boost is False
+    ec._temp = 90                          # temp spikes back over boost_on
+    clock.t += 10                          # t=1015 — cooldown still active
+    gov.apply_once()
+    assert ec.cooler_boost is False, "re-engaged inside cooldown"
+    clock.t += 25                          # t=1040 — cooldown elapsed
+    gov.apply_once()
+    assert ec.cooler_boost is True
+
+
+def test_journal_oscillation_no_longer_limit_cycles():
+    """Replay of the live Dec-25 journal sequence (5 s polls) that made the
+    old 85/78 band hammer boost on/off every sample. With the guards, boost
+    engages once and holds for the whole observed window."""
+    clock = FakeClock()
+    gov, ec = governor_at(86, clock=clock)
+    gov.apply_once()                       # 86 >= 85 -> boost on
+    assert ec.cooler_boost is True
+    for t in (77, 90, 76, 86, 75):
+        ec._temp = t
+        clock.t += 5
+        gov.apply_once()
+        assert ec.cooler_boost is True, f"boost dropped at temp {t}"
+
+
+def test_policy_validation_rejects_negative_timers():
+    with pytest.raises(ValueError):
+        ThermalGovernor(ec=FakeEC(), policy={"cooler_boost_dwell_s": -1})
+    with pytest.raises(ValueError):
+        ThermalGovernor(ec=FakeEC(), policy={"cooler_boost_cooldown_s": -0.5})
+
+
+def test_policy_validation_rejects_zero_confirm_count():
+    with pytest.raises(ValueError):
+        ThermalGovernor(ec=FakeEC(), policy={"cooler_boost_confirm_n": 0})
 
 
 def test_quiet_when_cool_drops_to_silent():

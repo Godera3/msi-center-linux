@@ -171,7 +171,13 @@ def cmd_fan(args) -> int:
     print(f"Cooler Boost: {'on' if ec.cooler_boost else 'off'}")
     print("Governor thresholds:")
     for k, v in DEFAULT_POLICY.items():
+        if k.endswith(("_s", "_n")):   # time/count guards, not temperatures
+            continue
         print(f"  {k}: {v}°C")
+    print("Boost cycle guards: dwell {}s · confirm {} cool samples · cooldown {}s".format(
+        DEFAULT_POLICY["cooler_boost_dwell_s"],
+        DEFAULT_POLICY["cooler_boost_confirm_n"],
+        DEFAULT_POLICY["cooler_boost_cooldown_s"]))
     print("\nUse --watch to run the governor, --once to apply one evaluation.")
     return 0
 
