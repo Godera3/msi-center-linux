@@ -97,8 +97,10 @@ def pkexec_write(path: Path, value: str, timeout: float = 60.0) -> None:
                                         stdin=subprocess.DEVNULL)
             else:
                 cmd = ["pkexec", "tee", str(path)]
+                # input= supplies stdin; passing stdin=DEVNULL alongside it
+                # makes subprocess.run raise ValueError on Python 3.12+.
                 result = subprocess.run(cmd, input=value.encode(), capture_output=True,
-                                        timeout=timeout, stdin=subprocess.DEVNULL)
+                                        timeout=timeout)
     except FileNotFoundError:
         raise RuntimeError("pkexec is not installed — cannot elevate sysfs writes")
     except subprocess.TimeoutExpired:

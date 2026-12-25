@@ -119,6 +119,29 @@ def test_pkexec_falls_back_to_tee():
         assert args == ["pkexec", "tee", "/sys/example"]
 
 
+def test_pkexec_tee_fallback_never_mixes_stdin_and_input():
+    # Regression: subprocess.run raises ValueError when stdin and input are
+    # passed together (reproduced live on Python 3.12). Every off-whitelist
+    # write crashed instead of showing the password prompt. The value must
+    # reach tee through input= alone. The plain Mock above hides this; this
+    # test captures the real kwargs.
+    calls = []
+
+    def fake_run(cmd, **kwargs):
+        calls.append((cmd, kwargs))
+        return mock.Mock(returncode=0, stderr=b"")
+
+    with mock.patch.object(ec_module.shutil, "which", return_value=None), \
+         mock.patch.object(ec_module.subprocess, "run", fake_run):
+        pkexec_write(Path("/sys/example"), "on")
+
+    assert calls, "subprocess.run was never called"
+    for cmd, kwargs in calls:
+        assert not ("stdin" in kwargs and "input" in kwargs), \
+            f"stdin and input passed together: {sorted(kwargs)}"
+        assert kwargs.get("input") == b"on"
+
+
 def test_pkexec_failure_raises():
     with mock.patch.object(ec_module.shutil, "which", return_value=None), \
          mock.patch.object(ec_module.subprocess, "run") as run:
