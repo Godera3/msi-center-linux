@@ -193,12 +193,13 @@ class PerformancePage(Page):
 
         # ── governor ──
         gov_card = Card("Thermal governor")
-        self.governor_status = Label("off", "mono")
+        self.governor_status = Label("off — firmware controls fans", "mono")
         gov_card.add_header_widget(self.governor_status)
         self.governor_sw = Switch("Auto")
         self.governor_sw.setToolTip(
             "Poll temperatures and step fan mode + cooler boost automatically. "
-            "The msi-center-fan systemd service runs this at boot.")
+            "Runs in-process while this window is open; with the governor off "
+            "the laptop firmware controls the fans.")
         self.governor_sw.clicked.connect(self.toggle_governor)
         gov_card.add_header_widget(self.governor_sw)
         self.band = GovernorBand(GOVERNOR_THRESHOLDS)
@@ -302,6 +303,14 @@ class PerformancePage(Page):
         self.async_write(lambda: self.ec.swap_fn_win(checked), self.scenario_status)
 
     def toggle_governor(self, checked):
+        # Design note: the governor runs in-process, so it lives and dies
+        # with this window — closing the GUI hands fan control back to the
+        # laptop firmware. That is a deliberate trade: no privileged daemon,
+        # no boot-time writes, but no fan policy while the GUI is closed.
+        # External writers (Fn+arrow hotkeys, a scenario pick from the CLI)
+        # are detected via the EC fingerprint and the manual-override stamp
+        # (fan.touch_manual_stamp); on detection the governor stands by
+        # instead of fighting the user.
         if checked:
             self._governor = ThermalGovernor(self.ec, interval=5.0)
             self._governor_thread = threading.Thread(
@@ -313,7 +322,7 @@ class PerformancePage(Page):
             if self._governor:
                 self._governor.stop()
                 self._governor = None
-            self.governor_status.setText("off")
+            self.governor_status.setText("off — firmware controls fans")
 
     # governor thread: emit signals only, never touch widgets
     def _on_governor(self, status):

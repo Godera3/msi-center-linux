@@ -39,16 +39,16 @@ apps run as the user and elevate only the specific sysfs writes.
 ```bash
 git clone https://github.com/Godera3/msi-center-linux.git
 cd msi-center-linux
-sudo ./install.sh   # system-wide install, polkit rule, desktop entry, fan service
+sudo ./install.sh   # system-wide install, polkit rule, desktop entry
 ```
 
-`install.sh` installs the package system-wide (so the root fan service runs
-root-owned code), removes any user-site install that would shadow it,
-installs the polkit rule that lets `msi-center-ec-write` run passwordless for
-whitelisted sysfs attributes (exact binary paths only — no suffix matching),
-installs the GUI desktop entry + icon, and enables `msi-center-fan.service`
-(thermal governor + re-applies the saved scenario at boot, running as root so
-EC writes need no pkexec).
+`install.sh` installs the package system-wide, removes any user-site install
+that would shadow it, installs the polkit rule that lets `msi-center-ec-write`
+run passwordless for whitelisted sysfs attributes (exact binary paths only —
+no suffix matching), and installs the GUI desktop entry + icon. System-wide
+install is what the polkit rule needs: it trusts only the exact `/usr/local/bin`
+or `/usr/bin` helper path, so a user-site install would make every EC write
+prompt for a password.
 
 For development, an editable user-site install also works:
 
@@ -80,7 +80,7 @@ msi-center-linux battery --profile balanced
 
 # Fan / thermal governor (thresholds with hysteresis)
 msi-center-linux fan --once          # evaluate once and apply
-msi-center-linux fan --watch         # governor loop (or systemd service, see install.sh)
+msi-center-linux fan --watch         # governor loop
 msi-center-linux fan --no-quiet      # never drop to silent at low temps
 
 # Keyboard backlight (0=Off, 1=Low, 2=Medium, 3=High)
@@ -174,7 +174,7 @@ msi_center_gui/     # PyQt6 control panel (msi-center-gui)
 └── theme.py, widgets.py   # Design tokens + stylesheet; animated gauges/rings/switches,
                            # scenario tiles, governor band, toasts, async-write workers
 
-data/               # polkit rule + example systemd unit for the fan governor
+data/               # polkit rule, desktop entry, app icon
 tests/              # pytest suite (ec, fan/scenarios, power)
 ```
 

@@ -1,12 +1,13 @@
 #!/bin/bash
 # Installer for msi-center-linux.
 # - Installs the package system-wide and console scripts into /usr/local/bin
-#   (system-wide, not user-site, so the root fan service runs root-owned code)
+#   (system-wide, not user-site: the polkit rule only trusts the exact
+#   system path, so a user-site install would make pkexec prompt for a
+#   password and shadow the whitelisted helper)
 # - Removes any user-site install, which would shadow /usr/local/bin in PATH
 # - After `git pull`, re-run this script to refresh the installed copy
 # - Installs the polkit rule so the whitelisted helper runs passwordless
 # - Installs the GUI desktop entry + icon
-# - Installs and enables the thermal governor systemd service (runs as root)
 set -euo pipefail
 
 if [[ $EUID -ne 0 ]]; then
@@ -36,20 +37,13 @@ install -m 0644 data/msi-center-linux.desktop /usr/share/applications/msi-center
 install -m 0644 data/msi-center-linux-icon.png /usr/share/pixmaps/msi-center-linux.png
 install -m 0644 data/msi-center-linux-icon.png /usr/share/icons/hicolor/512x512/apps/msi-center-linux.png
 
-echo "== Installing + enabling the thermal governor service =="
-install -m 0644 data/msi-center-fan.service /etc/systemd/system/msi-center-fan.service
-systemctl daemon-reload
-systemctl enable --now msi-center-fan.service
-systemctl restart msi-center-fan.service   # pick up new governor code on re-install
-
 echo
 echo "== Done =="
 echo "GUI:        msi-center-gui   (or the MSI Center desktop entry)"
 echo "CLI:        msi-center-linux <ec|thermal|battery|fan|keyboard|scenario|monitor|color|display|diagnostics>"
-echo "Governor:   systemctl status msi-center-fan.service"
+echo "Governor:   run 'msi-center-linux fan --watch' (terminal) or toggle Auto on the Performance page"
 echo
 echo "Uninstall:"
 echo "  pip3 uninstall -y msi-center-linux"
 echo "  rm /etc/polkit-1/rules.d/50-msi-center-linux.rules"
-echo "  systemctl disable --now msi-center-fan.service && rm /etc/systemd/system/msi-center-fan.service"
 echo "  rm /usr/share/applications/msi-center-linux.desktop /usr/share/pixmaps/msi-center-linux.png /usr/share/icons/hicolor/512x512/apps/msi-center-linux.png"
