@@ -10,6 +10,7 @@ temperatures, and step fan_mode / cooler_boost across configurable
 thresholds with hysteresis.
 """
 
+import sys
 import time
 import threading
 from pathlib import Path
@@ -36,10 +37,23 @@ MANUAL_STAMP = Path("/tmp/msi-center-linux-manual-stamp")
 
 
 def touch_manual_stamp() -> None:
+    """Stamp MANUAL_STAMP so the governor can tell a manual scenario pick.
+
+    Root-stamp trap: if a root process (e.g. a `scenario --apply-active`
+    run via sudo or at boot) ever rewrites this file, it becomes root-owned
+    and the user's GUI can no longer overwrite it — every scenario apply
+    would then fail to refresh the stamp, and the governor would treat
+    scenario clicks as its own writes. Warn on stderr instead of failing
+    silently; this module keeps no log file of its own, so stderr is the
+    record (journal for root runs, terminal otherwise).
+    """
     try:
         MANUAL_STAMP.write_text(str(time.time()))
-    except OSError:
-        pass
+    except OSError as e:
+        print(f"warning: could not update manual-override stamp {MANUAL_STAMP}: {e} "
+              f"— a root process may own it; the governor will ignore "
+              f"manual scenario picks until the stamp is writable again",
+              file=sys.stderr)
 
 
 class ThermalGovernor:
