@@ -139,6 +139,11 @@ class ScenarioManager:
             json.dump(data, f, indent=2)
         if self._active:
             self.ACTIVE_FILE.write_text(self._active)
+        else:
+            # remove_scenario() clears _active; a stale file here would be
+            # re-imported by _load_scenarios on the next start and make
+            # apply_active fail with "scenario not found".
+            self.ACTIVE_FILE.unlink(missing_ok=True)
 
     @property
     def scenarios(self) -> Dict[str, ScenarioConfig]:

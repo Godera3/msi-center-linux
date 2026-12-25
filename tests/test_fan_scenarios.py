@@ -178,6 +178,29 @@ def test_bad_entry_does_not_wipe_custom_scenarios(monkeypatch, tmp_path):
     assert mgr._load_errors
 
 
+def test_removing_active_scenario_clears_active_file(monkeypatch, tmp_path):
+    # remove_scenario() clears _active, but a stale ACTIVE_FILE left behind
+    # is re-imported by _load_scenarios on the next start — and then
+    # apply_active() fails with "scenario not found". The file must go too.
+    mgr, ec, power = _patched_manager(monkeypatch, tmp_path)
+    mgr.add_scenario(ScenarioConfig(
+        name="My Scenario", shift_mode=ShiftMode.TURBO, fan_mode=FanMode.ADVANCED,
+        cooler_boost=True, super_battery=False))
+    result = mgr.apply_scenario("my scenario")
+    assert result["ok"], result
+    assert mgr._active == "my_scenario"
+    assert mgr.ACTIVE_FILE.exists()
+
+    assert mgr.remove_scenario("my scenario") is True
+    assert not mgr.ACTIVE_FILE.exists(), "stale active_scenario file survived removal"
+
+    # A fresh manager must not resurrect the deleted key.
+    mgr2 = ScenarioManager(ec=mock.Mock(), power_ctrl=mock.Mock(), monitor=mock.Mock())
+    assert mgr2._active is None
+    assert mgr2.active_scenario is None
+    assert "my_scenario" not in mgr2.scenarios
+
+
 def test_manual_override_is_respected_below_safety_line():
     gov, ec = governor_at(50)          # cool: governor alone would pick "silent"
     gov.apply_once()                   # baseline adopted
